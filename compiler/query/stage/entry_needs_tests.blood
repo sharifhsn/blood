@@ -635,3 +635,23 @@ test "field getter keeps the borrowed token live across a sibling move" {
         }
     }
 }
+
+test "a literal flag narrows writes only for the proven branch" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            k2en_init()?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("std", k2en_std_pkg()), ("app", k2en_pkg("app", .User, true, 0u32, false, "app.main"))]
+            let head = "namespace app;\nstruct Pair { a: str, b: str }\nfn write(mut p: Pair, right: bool) { if right { p.b = \"new\" } else { p.a = \"new\" } }\n"
+            for flag in ["false", "true", "unknown", "false"] {
+                let src = "${head}fn caller(mut p: Pair, unknown: bool) -> u64 { let t: view str = p.b; write(mut p, $flag); t.len }"
+                let fault = k2en_check_fault(pkgs, k2en_default_units([], src), "app:app.caller", .Access, .Incremental)?
+                if flag == "false" {
+                    assert fault is .None
+                } else {
+                    let .Some(f) = fault else { assert false; return }
+                    assert f.why is .Rejected { diags } && diags.any(|d| d.code is .LiveView)
+                }
+            }
+        }
+    }
+}

@@ -727,7 +727,10 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     }
     let is_template = body_is_template(env.sig_view(own_ix), cfg, env, self_row)
     let has_closures = body_has_closures(cfg, ops)
-    if !grouped && !is_template && !has_closures { project_getters(mut ctx, mut cfg, env, slot_lineages, id)? }
+    if !grouped && !is_template && !has_closures {
+        project_getters(mut ctx, mut cfg, env, slot_lineages, id)?
+        specialize_literal_calls(mut ctx, cfg, env, slot_lineages, id, mut callees)?
+    }
     let check = blood.own.SccMemberInput { cfg, env, base_callees: callees, slot_to_member: [], self_row, target_os_mask }
     if grouped {
         // Record `std.rt.*` pure-boundary masking here while `ctx` can materialize missing inputs;
@@ -919,4 +922,113 @@ priv fn project_getters<R: blood_core.Reads>(mut ctx: R, mut g: blood.cfg.Cfg, e
         }
     }
     if move index is .Some(ix) { g.intern_siblings(mut ix, env) }
+}
+
+/// A bounded specialization for a direct call with a literal Boolean as its
+/// second argument. Only a simple diamond of direct field assignments is
+/// understood. All other graphs retain the original union of possible writes.
+priv fn literal_flag(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> Option<bool> {
+    let .Temp(t) = arg else { return .None }
+    if !(g.types.nodes[blood.Ordinal.index(g.temp_ty(t))] is .Bool) { return .None }
+    for op in g.ops.rows {
+        if op is .Pure { dst, scalar: .Lit(bits), .. } && dst == t && bits <= 1 { return .Some(bits == 1) }
+    }
+    .None
+}
+
+/// The join after an if expression can store and move a local unit value.
+/// It has no storage in either formal.
+priv fn guard_unit_local(g: blood.cfg.Cfg, p: blood.cfg.Place) -> bool {
+    if p.steps.len() != 0 || !(g.types.nodes[blood.Ordinal.index(p.ty)] is .Unit) { return false }
+    match p.root {
+        .Temp => true,
+        .Local(l) => blood.Ordinal.index(l) >= g.header.param_count.to_u64(),
+        .Arena => false,
+    }
+}
+
+/// Follow only the selected path. No calls, dereferences, loops, non-unit moves,
+/// other predicates, unknown stores or mutable handles are permitted on it.
+priv fn guarded_writes(g: blood.cfg.Cfg, flag: bool) -> Option<Vec<u32>> {
+    if g.header.param_count != 2 || g.header.group is .Some || g.header.needs.len() != 0
+        || g.header.fails.len() != 0 || g.closures.rows.len() != 0 || g.blocks.rows.len() > 8
+        || g.locals.rows[0].binder != .Mut || g.locals.rows[1].binder != .View
+        || !(g.types.nodes[blood.Ordinal.index(g.locals.rows[1].ty)] is .Bool) { return .None }
+    let writes: Vec<u32> = []
+    let at = g.entry
+    let chose = false
+    for _ in 0..g.blocks.rows.len() {
+        let block = g.block_view(at)
+        if block.params.len() != 0 || block.edge_args.len() != 0 { return .None }
+        let predicate: Option<blood.cfg.TempId> = .None
+        for id in block.ops {
+            match g.ops.rows[blood.Ordinal.index(id)] {
+                .Read { dst, site } => {
+                    let u = g.use_site(site)
+                    let p = g.place_view(u.place)
+                    if guard_unit_local(g, p) { continue }
+                    if u.how is .Mut | .Move || p.steps.len() != 0
+                        || !(p.root is .Local(l) && blood.Ordinal.index(l) == 1) { return .None }
+                    predicate = .Some(dst)
+                }
+                .Fill { dst, .. } => {
+                    let p = g.place_view(dst)
+                    if guard_unit_local(g, p) { continue }
+                    let .Local(l) = p.root else { return .None }
+                    if blood.Ordinal.index(l) != 0 || p.steps.len() != 1 { return .None }
+                    let .Field(field) = p.steps[0] else { return .None }
+                    writes.push(field)
+                }
+                .Pure { args, .. } if args.len() == 0 => ()
+                .ScopeEnd => ()
+                _ => return .None
+            }
+        }
+        match block.term {
+            .Branch { cond, yes, no } if !chose && predicate == .Some(cond) => {
+                chose = true
+                at = if flag { yes } else { no }
+            }
+            .Goto(to) => at = to
+            .Return if chose => return .Some(move writes)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// A slot is shared by its calls. Refine a private copy only for a single
+/// direct use and never replace the callee's published summary.
+priv fn specialize_literal_calls<R: blood_core.Reads>(mut ctx: R, g: blood.cfg.Cfg, env: blood.Sigs,
+        slots: Vec<Option<blood.ingest.Lineage>>, own: blood_core.DefId,
+        mut callees: Vec<Option<blood.FactsSig>>) fails { blood_core.ReadFault } {
+    for op in g.ops.rows {
+        let .Call { callee: .Slot(slot), args, conventions, evidence, type_args, .. } = op else { continue }
+        if args.len() != 2 || conventions != [.Mut, .View] || evidence.len() != 0 || type_args.len() != 0 { continue }
+        let s = slot.to_u64()
+        if s >= callees.len() || s >= slots.len() || s >= env.slot.len() { continue }
+        let .Some(sig) = callees[s] else { continue }
+        if sig.changes.len() != 2 || sig.changes[0].len() < 2 || sig.changes[1].len() != 0 ||
+            sig.escapes.len() != 0 || sig.changes[0].any(|p| p.input != 0 || p.steps.len() != 1 || !(p.steps[0] is .Field)) { continue }
+        let .Some(flag) = literal_flag(g, args[1]) else { continue }
+        let .Some(lin) = slots[s] else { continue }
+        if as_id(lin) == own { continue }
+        let uses = 0u64
+        for other in g.ops.rows {
+            if other is .Call { callee: .Slot(k), .. } && k == slot { uses += 1 }
+        }
+        if uses != 1 { continue }
+        let row = env.slot[s].to_u64()
+        if row >= env.sig_count() || env.sig_view(row).generics.len() != 0 { continue }
+        let .Checked { cfg, body_kind: .Fn, .. } = body_run_own_input(mut ctx, as_id(lin))? else { continue }
+        let .Some(writes) = guarded_writes(cfg, flag) else { continue }
+        let exact = sig.clone()
+        let kept: Vec<blood.ParamPath> = []
+        for p in sig.changes[0] {
+            if p.steps[0] is .Field(field) && writes.contains(field) { kept.push(p.clone()) }
+        }
+        exact.changes[0] = move kept
+        exact.hash = blood.own.sig_hash(exact)
+        callees[s] = .Some(move exact)
+    }
 }
