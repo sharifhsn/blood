@@ -592,3 +592,46 @@ test "k2 dep extern/layer provide, default-layer entry wiring, dep allow_ffi gat
         }
     }
 }
+
+/// Recheck the same client after a body-only edit to the getter. Its signature
+/// and (conservatively) whole-parameter loan may stay unchanged. #1187.
+test "field getter permits a sibling write and invalidates on a changed projection" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            k2en_init()?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("std", k2en_std_pkg()), ("app", k2en_pkg("app", .User, true, 0u32, false, "app.main"))]
+            let head = "namespace app;\nstruct Pair { a: str, b: str }\nfn get(p: Pair) -> view str "
+            let use = "\nfn caller(mut p: Pair) -> u64 { let v = get(p); p.a = \"new\"; v.len }\n"
+            for expr in ["{ p.b }", "{ p.a }", "{ p.b }", "from { p } { p.b }"] {
+                let unit = k2en_default_units([], "$head$expr$use")
+                let fault = k2en_check_fault(pkgs, unit, "app:app.caller", .Access, .Incremental)?
+                if expr == "{ p.b }" {
+                    assert fault is .None
+                } else {
+                    let .Some(f) = fault else { assert false; return }
+                    assert f.why is .Rejected { diags } && diags.any(|d| d.code is .LiveView)
+                }
+            }
+        }
+    }
+}
+
+test "field getter keeps the borrowed token live across a sibling move" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            k2en_init()?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("std", k2en_std_pkg()), ("app", k2en_pkg("app", .User, true, 0u32, false, "app.main"))]
+            let head = "namespace app;\nlinear struct Token { id: u64 }\nstruct Pair { a: Token, b: Token }\nfn get(p: Pair) -> view Token { p.b }\n"
+            for field in ["a", "b"] {
+                let src = "${head}fn caller(mut p: Pair) -> u64 { let t = get(p); let x = move p.$field; let id = t.id; p.$field = move x; id }"
+                let fault = k2en_check_fault(pkgs, k2en_default_units([], src), "app:app.caller", .Access, .Incremental)?
+                if field == "a" {
+                    assert fault is .None
+                } else {
+                    let .Some(f) = fault else { assert false; return }
+                    assert f.why is .Rejected { diags } && diags.any(|d| d.code is .LiveView)
+                }
+            }
+        }
+    }
+}

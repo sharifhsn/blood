@@ -727,6 +727,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     }
     let is_template = body_is_template(env.sig_view(own_ix), cfg, env, self_row)
     let has_closures = body_has_closures(cfg, ops)
+    if !grouped && !is_template && !has_closures { project_getters(mut ctx, mut cfg, env, slot_lineages, id)? }
     let check = blood.own.SccMemberInput { cfg, env, base_callees: callees, slot_to_member: [], self_row, target_os_mask }
     if grouped {
         // Record `std.rt.*` pure-boundary masking here while `ctx` can materialize missing inputs;
@@ -799,4 +800,123 @@ priv fn body_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         }
         .Err(error) => body_refuse(mut ctx, id, error)?
     }
+}
+
+/// Exact getter certificates. A function that merely *may* return a field is
+/// insufficient: the entire checked body must compute just that projection.
+/// Keep explicit from clauses, callbacks, effects and contracts opaque.
+priv fn getter_field(g: blood.cfg.Cfg, text: bool) -> Option<u32> {
+    if g.header.param_count != 1 || g.header.from.len() != 0 || g.header.group is .Some
+        || g.header.needs.len() != 0 || g.header.fails.len() != 0 || g.header.inline_never
+        || g.header.budget is .Some || g.header.target_features != 0 || g.header.cold
+        || g.blocks.rows.len() != 1 || g.locals.rows.len() != 1 || g.locals.rows[0].binder != .View {
+        return .None
+    }
+    let block = g.blocks.rows[0]
+    let .Return(ret) = block.term else { return .None }
+    let ops = g.ops.rows
+    if block.ops.len() != ops.len() { return .None }
+    for i in 0..ops.len() { if blood.Ordinal.index(block.ops[i]) != i { return .None } }
+    let site = if text {
+        // A whole-string view is a slice [0..field.len], with two reads of
+        // the very same place. In particular, never erase a shorter slice.
+        if ops.len() != 5 { return .None }
+        let .Pure { dst: zero, scalar: .Lit(0), args: no_args, traps: false } = ops[0] else { return .None }
+        let .Read { dst: a, site: s } = ops[1] else { return .None }
+        let .Intrinsic { dst: len, row: .StrLen, args: len_args, .. } = ops[2] else { return .None }
+        let .Read { dst: b, site: t } = ops[3] else { return .None }
+        let .Intrinsic { dst, row: .StrSlice, args, .. } = ops[4] else { return .None }
+        if no_args.len() != 0 || len_args != [.Temp(a)] || args != [.Temp(b), .Temp(zero), .Temp(len)]
+            || ret != dst || g.use_site(s).place != g.use_site(t).place
+            || g.use_site(s).how != .Value || g.use_site(t).how != .Value { return .None }
+        s
+    } else {
+        if ops.len() != 1 { return .None }
+        let .Intrinsic { dst, row: .Lend, args, .. } = ops[0] else { return .None }
+        if ret != dst || args.len() != 1 { return .None }
+        let .Site(s) = args[0] else { return .None }
+        if g.use_site(s).how != .View { return .None }
+        s
+    }
+    let p = g.place_view(g.use_site(site).place)
+    if !(p.root is .Local(id) && blood.Ordinal.index(id) == 0) || p.steps.len() != 1 { return .None }
+    let .Field(index) = p.steps[0] else { return .None }
+    .Some(index)
+}
+
+priv fn getter_read(mut g: blood.cfg.Cfg, place: blood.cfg.PlaceId, ty: blood.TyId, span: Option<u32>,
+                    mut before: Vec<blood.cfg.OpId>) -> blood.cfg.TempId {
+    let dst = blood.push_id(mut g.temps, ty)
+    let op: blood.cfg.OpId = blood.Ordinal.of(g.ops.rows.len())
+    let site = blood.push_id(mut g.uses, blood.cfg.UseSite { op, place, how: .Value })
+    before.push(blood.cfg.cfg_append_op(mut g, .Read { dst, site }, span))
+    dst
+}
+
+priv fn getter_slice(mut g: blood.cfg.Cfg, place: blood.cfg.PlaceId, ty: blood.TyId, dst: blood.cfg.TempId,
+                     span: Option<u32>, mut before: Vec<blood.cfg.OpId>) -> blood.cfg.Op {
+    let tx = blood.TypeInterner.new()
+    let word = tx.intern(mut g.types, .Int { signed: false, bits: 64 })
+    let zero = blood.push_id(mut g.temps, word)
+    before.push(blood.cfg.cfg_append_op(mut g, .Pure { dst: zero, scalar: .Lit(0), args: [], traps: false }, span))
+    let a = getter_read(mut g, place, ty, span, mut before)
+    let len = blood.push_id(mut g.temps, word)
+    before.push(blood.cfg.cfg_append_op(mut g, .Intrinsic { dst: len, row: .StrLen, args: [.Temp(a)] }, span))
+    let b = getter_read(mut g, place, ty, span, mut before)
+    .Intrinsic { dst, row: .StrSlice, args: [.Temp(b), .Temp(zero), .Temp(len)] }
+}
+
+/// Expose an exact field lend in the caller's CFG *before* both access
+/// checking and BIR verification. Keep the ordinary call-site dependencies
+/// and record the TypedCore read so changing the getter invalidates callers.
+priv fn project_getters<R: blood_core.Reads>(mut ctx: R, mut g: blood.cfg.Cfg, env: blood.Sigs,
+        slots: Vec<Option<blood.ingest.Lineage>>, own: blood_core.DefId) fails { blood_core.ReadFault } {
+    let index = Option<blood.cfg.PlaceIndex>.None
+    for bi in 0..g.blocks.rows.len() {
+        let ops = g.blocks.rows[bi].ops.clone()
+        let patched: Vec<blood.cfg.OpId> = []
+        let start = 0u64
+        for i in 0..ops.len() {
+            let id = ops[i]
+            let .Call { dst, callee: .Slot(slot), args, conventions, evidence, type_args } = g.ops.rows[blood.Ordinal.index(id)] else { continue }
+            if args.len() != 1 || conventions != [.View] || evidence.len() != 0 || type_args.len() != 0 { continue }
+            let .Site(site) = args[0] else { continue }
+            let u = g.use_site(site)
+            if u.how != .View || i == 0 || u.op != ops[i-1] { continue }
+            let pl = g.place_view(u.place)
+            if pl.steps.len() != 0 || !(pl.root is .Local) { continue }
+            let .View(elem) = g.types.nodes[blood.Ordinal.index(g.temp_ty(dst))] else { continue }
+            let text = g.types.nodes[blood.Ordinal.index(elem)] is .Str
+            let s = slot.to_u64()
+            if s >= slots.len() || s >= env.slot.len() { continue }
+            let .Some(lin) = slots[s] else { continue }
+            let row = env.slot[s].to_u64()
+            if as_id(lin) == own || row >= env.sig_count() { continue }
+            let sig = env.sig_view(row)
+            if sig.generics.len() != 0 || !(sig.node is .Fn { has_requires: false, intrinsic: .None, .. }) { continue }
+            let .Checked { cfg, body_kind: .Fn, .. } = body_run_own_input(mut ctx, as_id(lin))? else { continue }
+            let .Some(field) = getter_field(cfg, text) else { continue }
+            if index is .None { index = .Some(blood.cfg.PlaceIndex.of(g)) }
+            let .Some(ix) = move index else { fail blood_core.ReadFault.Inconsistent }
+            let place = ix.step(mut g, u.place, .Field(field), elem)
+            index = .Some(move ix)
+            let span = g.op_span(id)
+            let next: blood.cfg.Op = if text {
+                for j in start..i { patched.push(ops[j]) }
+                start = i
+                getter_slice(mut g, place, elem, dst, span, mut patched)
+            } else {
+                let projected = blood.push_id(mut g.uses, blood.cfg.UseSite { place, how: .View, op: id })
+                .Intrinsic { dst, row: .Lend, args: [.Site(projected)] }
+            }
+            blood.cfg.cfg_set_row(mut g.ops, id, move next)
+        }
+        if patched.len() > 0 {
+            for j in start..ops.len() { patched.push(ops[j]) }
+            let block = g.blocks.rows[bi].clone()
+            block.ops = move patched
+            blood.cfg.cfg_set_row(mut g.blocks, blood.Ordinal.of(bi), move block)
+        }
+    }
+    if move index is .Some(ix) { g.intern_siblings(mut ix, env) }
 }
