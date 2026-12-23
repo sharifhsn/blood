@@ -121,6 +121,7 @@ priv fn lsp_collect_hints(
         let hints: Vec<blood.lsp.InlayHint> = []
         for i in rows.view_of() {
             let row = read.by_id.get_cloned(be.defs[i].id) ?? continue
+            lsp_argument_hints(be, read.defs[row], be.defs[i], doc, mut hints)
             lsp_member_hints(mut cs, mut cache, read.defs[row], be.defs[i], doc, be.encoding, mut hints)
         }
         hints.sort_by(|a: blood.lsp.InlayHint, b: blood.lsp.InlayHint| -> Ordering {

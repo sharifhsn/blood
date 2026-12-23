@@ -61,6 +61,17 @@ priv fn lsp_single_fault_reply(
 }
 
 priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let reply = lsp_refresh_overlay(mut be)
+    be.diagnostics = Map.new()
+    if reply is .Diagnostics { batch, .. } {
+        for item in batch {
+            if !item.diagnostics.is_empty() { be.diagnostics.insert(item.uri.clone(), item.diagnostics.clone()) }
+        }
+    }
+    reply
+}
+
+priv fn lsp_refresh_overlay(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     be.current_index = false
     be.inlay_hints = Map.new()
     lsp_ensure_roots(mut be)
@@ -348,6 +359,11 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     }
 
     be.current_index = true
+    be.source_digests = qv2_source_map(program, capture.digests)
+    be.entry_names = Set.new()
+    for pkg in program.pkgs {
+        if pkg.entry != "" { let _ = be.entry_names.insert(pkg.entry.clone()) }
+    }
     // Request `Phase.Access` (matching `Command.Check` in `qv2_host_roots`) so ownership, borrow,
     // and linearity diagnostics are produced alongside `.Check` / `.Contract`.
     let open_products: Vec<blood_core.Product> = [
@@ -503,6 +519,8 @@ priv fn lsp_backend_handle(
                 be.defs_by_path = Map.new()
                 be.snapshots = blood.lsp.SnapshotStore.new()
                 be.inlay_hints = Map.new()
+                be.diagnostics = Map.new()
+                be.source_digests = Map.new()
                 be.uri_by_rel = Map.new()
                 be.current_index = false
                 be.has_indexed = false
@@ -548,6 +566,10 @@ priv fn lsp_backend_handle(
                 }
             }
             .Definition { id, result, token }
+        }
+        .Editor { id, uri, version, query, token } => {
+            let result = lsp_editor_query(mut be, uri, version, move query)
+            .Editor { id, result, token }
         }
         .InlayHints { id, uri, version, range, token } => {
             let result = lsp_hints_in_range(be, uri, version, range)

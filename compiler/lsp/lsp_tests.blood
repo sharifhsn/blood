@@ -122,6 +122,7 @@ fn RecordingHost.handle(mut host: RecordingHost, move action: LspAction) -> LspR
         },
         LspAction.Completion { id, token, .. } => LspReply.Completion { id, result: [], token },
         LspAction.InlayHints { id, token, .. } => LspReply.InlayHints { id, result: [], token },
+        LspAction.Editor { id, token, .. } => LspReply.Editor { id, result: .Empty, token },
         LspAction.References { id, token, .. } => LspReply.References { id, result: [], token },
         LspAction.Definition { id, doc, token, .. } => {
             LspReply.Definition {
@@ -153,6 +154,7 @@ priv fn lsp_test_action_token(ev: LspEvent) -> u64 {
         LspEvent.Action { action } => match action {
             LspAction.Hover { token, .. } => token,
             LspAction.InlayHints { token, .. } => token,
+            LspAction.Editor { token, .. } => token,
             LspAction.Definition { token, .. } => token,
             LspAction.DocumentSymbols { token, .. } => token,
             LspAction.WorkspaceSymbols { token, .. } => token,
@@ -1916,4 +1918,22 @@ test "inlay hints use versioned ranges and reject cancelled replies" {
     assert server_apply(mut s, .InlayHints { id: id.clone(), result: [], token }).is_empty()
     let invalid = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///a"}}}"#)
     assert invalid[0].contains("-32602")
+}
+
+test "editor requests negotiate the legend and reject cancelled or malformed edits" {
+    let s = Server.new("test")
+    let host = lsp_test_host()
+    let init = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#)
+    for key in ["signatureHelpProvider", "semanticTokensProvider", "documentHighlightProvider", "renameProvider", "codeActionProvider"] {
+        assert init[0].contains(key)
+    }
+    let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    let _ = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a","languageId":"blood","version":3,"text":"fn foo() {}"}}}"#)
+    let events = s.step(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///a"}}}"#)
+    let .Action { action: .Editor { id, version, token, query, .. } } = events[0] else { assert false; return }
+    assert version == 3 && query is .Tokens { range: .None }
+    let _ = s.step(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#)
+    assert server_apply(mut s, .Editor { id: id.clone(), result: .Empty, token }).is_empty()
+    let bad = lsp_test_step(mut s, mut host, r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3}}}"#)
+    assert bad[0].contains("-32602")
 }

@@ -910,7 +910,9 @@ priv fn lsp_index_from_read(
                 field_docs.insert(field.clone(), doc)
             }
         }
+        let params: Vec<LspParam> = if d.tag == "fn" { lsp_params(sig) } else { [] }
         defs.push(LspDefInfo {
+            params,
             operations,
             field_docs,
             uses,

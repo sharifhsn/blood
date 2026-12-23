@@ -39,6 +39,7 @@ pub enum LspAction {
     Hover { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     Completion { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     InlayHints { id: RpcId, uri: str, version: i64, range: Range, token: u64 },
+    Editor { id: RpcId, uri: str, version: i64, query: EditorQuery, token: u64 },
     References { id: RpcId, doc: OpenDoc, byte_offset: u64, include_declaration: bool, token: u64 },
     Definition { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     DocumentSymbols { id: RpcId, doc: OpenDoc, token: u64 },
@@ -60,6 +61,7 @@ pub enum LspReply {
     Hover { id: RpcId, result: Option<Hover>, token: u64 },
     Completion { id: RpcId, result: Vec<CompletionItem>, token: u64 },
     InlayHints { id: RpcId, result: Vec<InlayHint>, token: u64 },
+    Editor { id: RpcId, result: EditorResult, token: u64 },
     References { id: RpcId, result: Vec<Location>, token: u64 },
     Definition { id: RpcId, result: Option<Location>, token: u64 },
     DocumentSymbols { id: RpcId, result: Vec<DocumentSymbol>, token: u64 },
@@ -98,6 +100,7 @@ priv fn null_reply(move action: LspAction) -> LspReply {
         LspAction.Hover { id, token, .. } => LspReply.Hover { id, result: Option.None, token },
         LspAction.Completion { id, token, .. } => LspReply.Completion { id, result: [], token },
         LspAction.InlayHints { id, token, .. } => LspReply.InlayHints { id, result: [], token },
+        LspAction.Editor { id, token, .. } => LspReply.Editor { id, result: .Empty, token },
         LspAction.References { id, token, .. } => LspReply.References { id, result: [], token },
         LspAction.Definition { id, token, .. } => LspReply.Definition { id, result: Option.None, token },
         LspAction.DocumentSymbols { id, token, .. } => LspReply.DocumentSymbols { id, result: [], token },
@@ -119,6 +122,7 @@ priv enum PendingRequestKind {
     Hover,
     Completion,
     InlayHints,
+    Editor,
     References,
     Definition,
     DocumentSymbols,
@@ -167,6 +171,18 @@ pub fn default_capabilities(enc: PositionEncoding) -> ServerCapabilities {
         definition_provider: true,
         references_provider: true,
         inlay_hint_provider: true,
+        signature_help_provider: SignatureOptions { trigger_characters: ["(", ","] },
+        semantic_tokens_provider: SemanticOptions {
+            legend: TokenLegend {
+                token_types: ["variable", "parameter", "function", "method", "struct", "enum", "interface", "type", "property", "namespace", "enumMember"],
+                token_modifiers: ["declaration", "readonly", "modification", "defaultLibrary"],
+            },
+            full: true,
+            range: true,
+        },
+        document_highlight_provider: true,
+        rename_provider: RenameOptions { prepare_provider: true },
+        code_action_provider: ActionOptions { code_action_kinds: ["quickfix"] },
         completion_provider: CompletionOptions { trigger_characters: ["."] },
         document_symbol_provider: true,
         workspace_symbol_provider: true,
@@ -387,6 +403,12 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
                 action_event(LspAction.Hover { id, doc, byte_offset: off, token })
             },
         }
+    }
+    if method == "textDocument/signatureHelp" || method == "textDocument/documentHighlight" ||
+        method == "textDocument/prepareRename" || method == "textDocument/rename" ||
+        method == "textDocument/semanticTokens/full" || method == "textDocument/semanticTokens/range" ||
+        method == "textDocument/codeAction" {
+        return editor_request(mut s, id, method, params_json)
     }
     if method == "textDocument/inlayHint" {
         let params = std.json.decode<InlayHintParams>(params_json) ?? return single_err_reply(id, ERR_INVALID_PARAMS, "invalid inlayHint params")
@@ -996,6 +1018,10 @@ priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
                 .Some(loc) => [encode_rpc_response(rpc_ok(id, std.json.encode<Location>(loc)))],
                 .None => [encode_rpc_response(rpc_ok_null(id))],
             }
+        },
+        LspReply.Editor { id, result, token } => {
+            if !take_matching_in_flight(mut s, id, PendingRequestKind.Editor, token) { return [] }
+            [encode_rpc_response(editor_reply(id, move result))]
         },
         LspReply.InlayHints { id, result, token } => {
             if !take_matching_in_flight(mut s, id, PendingRequestKind.InlayHints, token) { return [] }

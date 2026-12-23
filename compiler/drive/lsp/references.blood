@@ -13,6 +13,8 @@ priv struct LspOccurrence {
     priv symbol: LspSymbol
     priv span: blood.lsp.ByteSpan
     priv declaration: bool = false
+    priv parameter: bool = false
+    priv write: bool = false
     priv expr: Option<u32> = .None
 }
 
@@ -78,7 +80,7 @@ priv fn lsp_occurrences(
         if targets.get_cloned(e.to_u32()) is .Some(to) {
             let label = defs_last_segment(read.defs[kept[to]].name.label)
             if lsp_head_span(tokens, base, lo, hi, label, dots.contains(e.to_u32())) is .Some(span) {
-                out.push(LspOccurrence { symbol: LspSymbol { row: to }, span })
+                out.push(LspOccurrence { symbol: LspSymbol { row: to }, span, expr: .Some(e.to_u32()) })
             }
         } else if locals is .Some(table) && table.expr_at(e) is .Some(slot) && slot.to_u64() < d.sidecar.locals.len() {
             let label = d.sidecar.locals[slot.to_u64()]
@@ -86,7 +88,10 @@ priv fn lsp_occurrences(
             let declaration = d.def.exprs[e] is .Let
             if !declaration && !(d.def.exprs[e] is .Param || d.def.exprs[e] is .Local) { continue }
             if lsp_head_span(tokens, base, lo, hi, label, false) is .Some(span) {
-                out.push(LspOccurrence { symbol: LspSymbol { row, local: .Some(slot) }, span, declaration, expr: .Some(e.to_u32()) })
+                let at = lsp_token_at(tokens, span.lo - base)
+                let write = !declaration && lsp_write_token(tokens, at)
+                out.push(LspOccurrence { symbol: LspSymbol { row, local: .Some(slot) }, span, declaration,
+                    parameter: d.def.exprs[e] is .Param, write, expr: .Some(e.to_u32()) })
             }
         }
     }
@@ -100,7 +105,7 @@ priv fn lsp_occurrences(
                 let param = params[p]
                 if param.span.lo.to_u64() < skip || param.name == "_" { continue }
                 if lsp_head_span(tokens, base, param.span.lo.to_u64() - skip, param.span.hi.to_u64() - skip, param.name, false) is .Some(span) {
-                    out.push(LspOccurrence { symbol: LspSymbol { row, local: .Some(p.to_u32()) }, span, declaration: true })
+                    out.push(LspOccurrence { symbol: LspSymbol { row, local: .Some(p.to_u32()) }, span, declaration: true, parameter: true })
                 }
             }
         }
@@ -125,15 +130,20 @@ priv fn lsp_occurrences(
     out
 }
 
+priv fn lsp_occurrence_at(be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Option<LspOccurrence> {
+    if !be.current_index { return .None }
+    let snap = be.snapshots.entries.get_view_str(doc.uri) ?? return .None
+    if snap.version != doc.version || snap.text != doc.text { return .None }
+    let hit = snap.lookup(off) ?? return .None
+    for occ in be.defs[hit.def_index].uses {
+        if occ.span.touches(off) { return .Some(occ) }
+    }
+    .None
+}
+
 priv fn lsp_references(be: LspBackend, doc: blood.lsp.OpenDoc, off: u64, include_declaration: bool) -> Vec<blood.lsp.Location> needs { std.sys.Fs } {
-    // Never mix a failed overlay refresh with ranges from an older revision.
-    if !be.current_index { return [] }
-    let snap = be.snapshots.get_cloned(doc.uri) ?? return []
-    if snap.text != doc.text { return [] }
-    let hit = snap.lookup(off) ?? return []
-    let symbol = for occ in be.defs[hit.def_index].uses {
-        if occ.span.touches(off) { break Option<LspSymbol>.Some(occ.symbol) }
-    } else { Option<LspSymbol>.None } ?? return []
+    let hit = lsp_occurrence_at(be, doc, off) ?? return []
+    let symbol = hit.symbol
     let out: Vec<blood.lsp.Location> = []
     let seen = Set.new<str>()
     let cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
