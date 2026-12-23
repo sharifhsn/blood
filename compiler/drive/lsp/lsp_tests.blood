@@ -1409,6 +1409,48 @@ pub fn broken(b: MyBox) -> u64 {
     }
 }
 
+test "lsp recovery preserves byte spans and resynchronizes at independent statements and declarations" {
+    let src = "namespace demo\r\npub fn bad() -> u64 {\r\n    let _ = \"🍃 } pub fn fake() {\"\r\n    let = 12; let = 9; 3\r\n}\r\npub fn other() -> u64 { 17 }\r\n"
+    assert (try blood.parse(src)).is_err()
+    let recovered = blood.recover_source(src, [])
+    assert recovered.diags.len() == 2 && recovered.gaps.len() == 2
+    assert recovered.text.len() == src.len()
+    let at = lt_find_byte(src, "pub fn other")
+    assert recovered.text[at..src.len()] == src[at..src.len()]
+    let tree = blood.parse(recovered.text)?
+    assert tree.items.len() == 2 && tree.items[1].name == "other"
+    assert tree.items[1].span.lo.to_u64() == at
+    assert (try blood.parse(src)).is_err()
+}
+
+test "lsp recovery retains independent diagnostics and current local identity on first open" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-recovery")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let disk = "namespace demo\npub fn main() -> u64 { 0 }\n"
+        lt_put("$root/main.blood", disk)?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { root: root.clone(), identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let src = "namespace demo\npub fn damaged() -> u64 { let = 0; 0 }\npub fn wrong() -> u64 { \"bad\" }\npub fn main() -> u64 { let good = 1u64; good }\n"
+        let reply = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) })
+        let .Some((_, ds)) = lt_diags_for(reply, uri) else { assert false; return }
+        assert ds.len() == 2 && ds[0].code == .Some("syntax_error") && ds[1].code == .Some("type_mismatch")
+        assert ds[0].range.start.line == 1 && ds[1].range.start.line == 2
+        assert lt_hover_has(mut be, uri, src, lt_find_byte(src, "good }"), "let good: u64", "1 read")
+        let changed = "namespace demo\npub fn broken() -> u64 { unknown_name }\npub fn main() -> u64 { let _a: u64 = false; let _b: u64 = \"bad\"; 1 }\n"
+        let more = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2, changed) })
+        let .Some((_, errors)) = lt_diags_for(more, uri) else { assert false; return }
+        assert errors.len() == 3 && errors[0].code == .Some("unbound_name")
+        assert errors[1].code == .Some("type_mismatch") && errors[2].code == .Some("type_mismatch")
+        let fixed = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 3, disk) })
+        let .Some((_, clean)) = lt_diags_for(fixed, uri) else { assert false; return }
+        assert clean.is_empty() && be.syntax_recovery.is_empty() && be.recovery.gaps.is_empty()
+    }
+}
+
 test "lsp_backend: recover completion scopes before first successful refresh" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })

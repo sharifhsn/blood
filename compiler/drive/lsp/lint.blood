@@ -64,7 +64,7 @@ priv fn lsp_lint_diagnostics(
     let wiring = Map.new<blood_core.DefId, blood.lint.Wiring>()
     // Missing checked edges cannot prove an export unreachable. Intrinsic
     // rules can still report on available members in an erroneous program.
-    if plan.wired && cs.is_clean() {
+    if plan.wired && cs.is_clean() && be.recovery.errors.is_empty() {
         let nodes = lint_k2_nodes(mut cs, read.sites, entries, decls, read.decl_at, plan.mounted, .ReachOnly)?
         let result = lint_k2_graph_and_wiring(
             mut cs, read.sites, entries, mut nodes, program, [], [], [],
@@ -80,6 +80,9 @@ priv fn lsp_lint_diagnostics(
     for finding in report.findings {
         let path = paths.get_cloned_str(finding.def_name) ?? continue
         if !be.uri_by_rel.contains_str(path) { continue }
+        if contexts.get_view_str(finding.def_name) is .Some(ctx) && blood.diag.ctx_anchor(ctx) is .Some(a) {
+            if lsp_damaged(be, path, a.file_byte_lo.to_u64()) { continue }
+        }
         let wd = finding.to_diagnostic(lsp_lint_span(be, path, finding, contexts))
         if lsp_ws_to_diagnostic(be, wd, path, be.uri_by_rel, upstream_paths, mut cache, be.encoding) is .Some((uri, diag)) {
             by_uri.push_entry<str, blood.lsp.Diagnostic>(uri, diag)

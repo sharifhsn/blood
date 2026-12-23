@@ -125,7 +125,7 @@ priv fn lsp_member_hints(
 
 priv fn lsp_collect_hints(
     be: LspBackend, mut cs: blood.query.QuerySession, read: K2Read,
-    mut types: Map<(u64, u32), LspLocalType>,
+    mut types: Map<(u64, u32), LspLocalType>, mut ownership: Map<u64, str>,
 ) -> Map<str, Vec<blood.lsp.InlayHint>> needs { std.sys.Fs } {
     let out = Map.new<str, Vec<blood.lsp.InlayHint>>()
     let cache = QueryDiagNameCache {}
@@ -136,6 +136,10 @@ priv fn lsp_collect_hints(
         let hints: Vec<blood.lsp.InlayHint> = []
         for i in rows.view_of() {
             let row = read.by_id.get_cloned(be.defs[i].id) ?? continue
+            if !lsp_damaged(be, path, be.defs[i].span.lo) {
+                let report = analyzer_ownership(mut cs, read, be.defs[i])
+                if report != "" { ownership.insert(i, move report) }
+            }
             lsp_argument_hints(be, read.defs[row], be.defs[i], doc, mut hints)
             lsp_member_hints(mut cs, mut cache, read.defs[row], be.defs[i], mut types, doc, be.encoding, mut hints)
         }

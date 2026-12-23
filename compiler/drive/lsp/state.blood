@@ -15,9 +15,9 @@
 ///   `scratch_work_dir` (deleted by `lsp_backend_close`) with `request.cache_dir = ""` so the
 ///   workspace and `--db` are never modified or locked exclusively. A mounted library with
 ///   no compatible incremental catalog takes the same scratch path.
-/// - **Last-good index preservation:** parse/lex/import faults emit hydrated `Diagnostic`s
-///   immediately while retaining `snapshots`, `defs`, and `defs_by_path` so `hover`, `definition`,
-///   and `documentSymbol` stay responsive on surrounding lines via `DocSnapshot.lookup_mapped`.
+/// - **Partial analysis:** parser and binding faults isolate damaged source regions in memory.
+///   Recheck surviving roots against the current overlay and publish their diagnostics together.
+///   When recovery cannot produce an index, preserve the last good snapshot for mapped lookups.
 ///   Transient/infrastructure failures fail closed by returning `LspReply.None` (never publishing
 ///   an empty diagnostic batch, and leaving the last-good index untouched on any pre-index failure)
 ///   and log a short note to stderr.
@@ -105,8 +105,12 @@ priv struct LspBackend {
     priv std_cache: Option<LspStdCache> = .None
     priv open_docs: Map<str, blood.lsp.OpenDoc> = Map.new()
     priv inlay_hints: Map<str, Vec<blood.lsp.InlayHint>> = Map.new()
+    priv ownership: Map<u64, str> = Map.new()
     priv local_types: Map<(u64, u32), LspLocalType> = Map.new()
     priv diagnostics: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
+    priv recovery: LspRecovery = LspRecovery {}
+    priv syntax_recovery: Map<str, blood.RecoveredSource> = Map.new()
+    priv member_diagnostics: Map<blood_core.DefId, LspMemberDiagnostics> = Map.new()
     priv source_digests: Map<str, blood_core.ContentDigest> = Map.new()
     priv entry_names: Set<str> = Set.new()
     priv uri_by_rel: Map<str, str> = Map.new()
@@ -673,6 +677,15 @@ priv fn lsp_located_faults_reply(
     upstream_paths: Set<str>,
 ) -> blood.lsp.LspReply needs { std.sys.Fs } {
     let by_uri: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
+    lsp_collect_faults(be, be.recovery.errors, delta, uri_by_rel, upstream_paths, mut by_uri)
+    lsp_collect_faults(be, faults, delta, uri_by_rel, upstream_paths, mut by_uri)
+    lsp_build_diag_reply(be.open_docs, by_uri)
+}
+
+priv fn lsp_collect_faults(
+    be: LspBackend, faults: Vec<blood.ingest.LocatedFault>, delta: blood.ingest.IngestDelta,
+    uri_by_rel: Map<str, str>, upstream_paths: Set<str>, mut by_uri: Map<str, Vec<blood.lsp.Diagnostic>>,
+) needs { std.sys.Fs } {
     let file_cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
     for lf in faults {
         let ctx = load_context(delta, lf.path)
@@ -691,5 +704,4 @@ priv fn lsp_located_faults_reply(
             }
         }
     }
-    lsp_build_diag_reply(be.open_docs, by_uri)
 }

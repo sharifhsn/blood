@@ -143,7 +143,7 @@ priv fn lsp_signature_help(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64)
     let ns = ""
     let instance = false
     let local_sig = ""
-    if lsp_completion_tree(doc.text, off, off) is .Some(tree) {
+    if lsp_cursor_tree(be, doc, off, off) is .Some(tree) {
         ns = tree.ns.clone()
         for scope in tree.scopes { if scope.span.lo.to_u64() < off { ns = scope.ns.clone() } }
         let bindings = lsp_visible_bindings(mut be, doc, tree, ns, off)

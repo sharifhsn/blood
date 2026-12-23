@@ -97,6 +97,22 @@ priv fn LspSuggestions.add(mut s: LspSuggestions, name: str, kind: u32, detail: 
     s.items.push(blood.lsp.CompletionItem { label: name.clone(), kind, detail: detail.clone(), documentation })
 }
 
+priv fn lsp_cursor_tree(be: LspBackend, doc: blood.lsp.OpenDoc, start: u64, end: u64) -> Option<blood.Surface> {
+    if be.syntax_recovery.get_view_str(doc.uri) is .Some(source) && source.text.len() == doc.text.len() {
+        for gap in source.gaps {
+            if gap.lo.to_u64() <= start && start <= gap.hi.to_u64() {
+                // Keep the live prefix within the declaration being edited.
+                // Recover the cursor itself with the normal completion parser.
+                let live = source.text[0..gap.lo.to_u64()].clone()
+                live.push(doc.text[gap.lo.to_u64()..doc.text.len()])
+                return lsp_completion_tree(live, start, end)
+            }
+        }
+        return lsp_completion_tree(source.text, start, end)
+    }
+    lsp_completion_tree(doc.text, start, end)
+}
+
 priv fn lsp_completion_tree(text: str, start: u64, end: u64) -> Option<blood.Surface> {
     let before = text[0..start].clone()
     // A newline followed by .Upper starts a new pattern, while .lower
@@ -478,7 +494,7 @@ priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Ve
     let end = off
     while start > 0 && lsp_is_ident_byte(doc.text.byte(start - 1)) { start -= 1 }
     while end < doc.text.len() && lsp_is_ident_byte(doc.text.byte(end)) { end += 1 }
-    let tree = lsp_completion_tree(doc.text, start, end) ?? return []
+    let tree = lsp_cursor_tree(be, doc, start, end) ?? return []
     let s = LspSuggestions { prefix: doc.text[start..off].clone() }
     let ns = tree.ns.clone()
     for scope in tree.scopes { if scope.span.lo.to_u64() < start { ns = scope.ns.clone() } }

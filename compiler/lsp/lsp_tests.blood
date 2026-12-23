@@ -1383,7 +1383,7 @@ test "lsp server: apply handles multi-URI cross-file diagnostics, stale clearing
             other => null_reply(move other),
         }
     })
-    assert versioned_batch.is_empty() && !s.published_uris.contains(uri_c)
+    assert versioned_batch.is_empty() && !s.published.contains_str(uri_c)
 
     // Unversioned diagnostics published in the same batch before didClose are still cleared once.
     let uri_d: str = "file:///w/d.blood"
@@ -1872,7 +1872,7 @@ test "server_apply skips active_uris sweep when a versioned diagnostic entry is 
         active_uris: Option.Some(Set.new<str>()),
     })
     assert stale_out.is_empty()
-    assert s.published_uris.contains("file:///w/a.blood") && s.published_uris.contains("file:///w/b.blood")
+    assert s.published.contains_str("file:///w/a.blood") && s.published.contains_str("file:///w/b.blood")
 
     // Fresh empty batch with active_uris still sweeps omitted b.blood while keeping a.blood.
     let keep: Set<str> = Set.new<str>()
@@ -1882,7 +1882,18 @@ test "server_apply skips active_uris sweep when a versioned diagnostic entry is 
         active_uris: Option.Some(move keep),
     })
     assert sweep_out.len() == 1u64 && sweep_out[0u64].contains("file:///w/b.blood")
-    assert s.published_uris.contains("file:///w/a.blood") && !s.published_uris.contains("file:///w/b.blood")
+    assert s.published.contains_str("file:///w/a.blood") && !s.published.contains_str("file:///w/b.blood")
+}
+
+test "diagnostics reuse only an identical publication at the same version" {
+    let s = Server.new("test")
+    let uri = "file:///a.blood"
+    assert publish_doc_diags(mut s, uri, .Some(2), [lsp_test_diag("a")]).len() == 1
+    assert publish_doc_diags(mut s, uri, .Some(2), [lsp_test_diag("a")]).is_empty()
+    assert publish_doc_diags(mut s, uri, .Some(2), [lsp_test_diag("b")]).len() == 1
+    assert publish_doc_diags(mut s, uri, .Some(3), [lsp_test_diag("b")]).len() == 1
+    assert publish_doc_diags(mut s, uri, .Some(3), []).len() == 1
+    assert publish_doc_diags(mut s, uri, .Some(3), []).is_empty()
 }
 
 test "completion and references track request tokens and UTF-16 offsets" {

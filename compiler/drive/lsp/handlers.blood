@@ -72,8 +72,27 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
 }
 
 priv fn lsp_refresh_overlay(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    be.recovery = LspRecovery {}
+    lsp_ensure_roots(mut be)
+    for uri in be.syntax_recovery.keys_view() {
+        let rel = lsp_rel_path(be.cfg.root, uri) ?? continue
+        let source = be.syntax_recovery.get_view_str(uri) ?? continue
+        lsp_use_syntax(mut be.recovery, rel, source)
+    }
+    // Never loop until the source is clean. A malformed workspace can
+    // expose another layer of missing names on each rebind.
+    for attempt in 0..4 {
+        be.recovery.retry = false
+        let result = lsp_refresh_attempt(mut be, attempt < 3)
+        if !be.recovery.retry { return result }
+    }
+    .None
+}
+
+priv fn lsp_refresh_attempt(mut be: LspBackend, recover: bool) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     be.current_index = false
     be.inlay_hints = Map.new()
+    be.ownership = Map.new()
     be.local_types = Map.new()
     lsp_ensure_roots(mut be)
     if be.open_docs.len() == 0u64 {
@@ -155,6 +174,9 @@ priv fn lsp_refresh_overlay(mut be: LspBackend) -> blood.lsp.LspReply needs { st
     }
 
     let stats = StatCacheV3 {}
+    for path in be.recovery.texts.keys_view() {
+        if be.recovery.texts.get_cloned_str(path) is .Some(text) { overlays.insert(path.clone(), text) }
+    }
     let capture = query_v2_capture(mut disk, be.cfg.root, program, mut stats, false)
     capture.delta = qv2_substitute(capture.delta, overlays)
     for i in 0u64..capture.delta.ops.len() {
@@ -289,7 +311,10 @@ priv fn lsp_refresh_overlay(mut be: LspBackend) -> blood.lsp.LspReply needs { st
                     let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
                 }
                 return match fault {
-                    .Rejected(rows) => lsp_located_faults_reply(be, rows, capture.delta, uri_by_rel, upstream_paths)
+                    .Rejected(rows) => {
+                        if recover && lsp_recover_import(mut be, rows, capture.delta, uri_by_rel, upstream_paths) { return .None }
+                        lsp_located_faults_reply(be, rows, capture.delta, uri_by_rel, upstream_paths)
+                    }
                     .Duplicate(name) => {
                         let label = blood.declared_join(name.ns, name.label)
                         let who = "${name.pkg}:$label"
@@ -370,16 +395,17 @@ priv fn lsp_refresh_overlay(mut be: LspBackend) -> blood.lsp.LspReply needs { st
     let open_products: Vec<blood_core.Product> = [
         blood.query.member_product(d.id, .Access)
         for d in be.defs
-        if !d.is_upstream_std && uri_by_rel.contains_str(d.path) && (d.id.hi != 0u64 || d.id.lo != 0u64)
+        if !d.is_upstream_std && uri_by_rel.contains_str(d.path) && (d.id.hi != 0u64 || d.id.lo != 0u64) &&
+            !lsp_damaged(be, d.path, d.span.lo)
     ]
     if open_products.len() == 0u64 {
         let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
-        return lsp_build_diag_reply(be.open_docs, Map.new())
+        return lsp_located_faults_reply(be, [], capture.delta, uri_by_rel, upstream_paths)
     }
     // Reuse the CLI's graph roots only when an open file can emit a wiring warning.
     // A lint setup failure leaves the compiler's normal Access roots intact.
     let plan = lsp_lint_plan(mut disk, mut read, program, open_rels, !upstream_pkgs.is_empty())
-    if plan is .Some(lint) && lint.wired {
+    if plan is .Some(lint) && lint.wired && be.recovery.errors.is_empty() {
         open_products = lint_k2_wired_products(lint.entries.view_of(), read.sites, lint.mounted, lint.paths)
     }
     request.scope = .Roots(open_products)
@@ -399,19 +425,26 @@ priv fn lsp_refresh_overlay(mut be: LspBackend) -> blood.lsp.LspReply needs { st
     let by_uri: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
     let file_cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
     let contexts = query_issue_contexts(mut cs, read.sites)
+    let previous = std.mem.take(mut be.member_diagnostics)
+    lsp_collect_faults(be, be.recovery.errors, capture.delta, uri_by_rel, upstream_paths, mut by_uri)
     for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
-        let .Some(groups) = qv2_diagnostic_groups(issue) else {
+        if read.by_id.get_cloned(issue.member) is .Some(ri) && ri < read.defs.len() && read.defs[ri].anchor is .Some(anchor) {
+            if lsp_damaged(be, cli_path_key(read.defs[ri].path), anchor.file_byte_lo.to_u64()) { continue }
+        }
+        let ctx = contexts.get_cloned(issue.member)
+        let .Some(messages) = lsp_member_messages(issue, ctx, mut previous, mut be.member_diagnostics) else {
             lsp_log("refresh failed: malformed fault payload")
             blood.query.QuerySession.into_resident(move cs, mut be.resident)
             return .None
         }
-        let ctx = contexts.get_cloned(issue.member)
         let fb = match read.by_id.get_cloned(issue.member) {
             .Some(ri) => if ri < read.defs.len() { read.defs[ri].path.clone() } else { "" }
             .None => ""
         }
-        for group in groups {
-            let wd = blood.diag.hydrate_fault_with_peers(group, ctx, Map.new(), 0u32)
+        for wd in messages {
+            // Synthetic typed holes and other diagnostics whose complete
+            // cause is a skipped range must never escape into the editor.
+            if wd.span is .Some(span) && span.byte_lo is .Some(lo) && lsp_damaged(be, cli_path_key(fb), lo.to_u64()) { continue }
             if lsp_ws_to_diagnostic(be, wd, fb, uri_by_rel, upstream_paths, mut file_cache, be.encoding) is .Some((uri, diag)) {
                 by_uri.push_entry<str, blood.lsp.Diagnostic>(uri, diag)
             }
@@ -423,7 +456,9 @@ priv fn lsp_refresh_overlay(mut be: LspBackend) -> blood.lsp.LspReply needs { st
         }
     }
     let types = Map.new<(u64, u32), LspLocalType>()
-    be.inlay_hints = lsp_collect_hints(be, mut cs, read, mut types)
+    let ownership = Map.new<u64, str>()
+    be.inlay_hints = lsp_collect_hints(be, mut cs, read, mut types, mut ownership)
+    be.ownership = move ownership
     be.local_types = move types
     blood.query.QuerySession.into_resident(move cs, mut be.resident)
     lsp_build_diag_reply(be.open_docs, by_uri)
@@ -505,15 +540,18 @@ priv fn lsp_backend_handle(
             .None
         }
         .DidOpen { doc } => {
+            let _ = be.syntax_recovery.remove(doc.uri)
             be.open_docs.insert(doc.uri.clone(), doc)
             lsp_refresh(mut be)
         }
         .DidChange { doc } => {
+            let _ = be.syntax_recovery.remove(doc.uri)
             be.open_docs.insert(doc.uri.clone(), doc)
             lsp_refresh(mut be)
         }
         .DidSave { .. } => lsp_refresh(mut be)
         .DidClose { uri } => {
+            let _ = be.syntax_recovery.remove(uri)
             let _ = be.open_docs.remove(uri)
             if be.open_docs.len() > 0u64 {
                 lsp_refresh(mut be)
@@ -522,8 +560,11 @@ priv fn lsp_backend_handle(
                 be.defs_by_path = Map.new()
                 be.snapshots = blood.lsp.SnapshotStore.new()
                 be.inlay_hints = Map.new()
+                be.ownership = Map.new()
                 be.local_types = Map.new()
                 be.diagnostics = Map.new()
+                be.member_diagnostics = Map.new()
+                be.recovery = LspRecovery {}
                 be.source_digests = Map.new()
                 be.uri_by_rel = Map.new()
                 be.current_index = false
@@ -541,12 +582,13 @@ priv fn lsp_backend_handle(
                 match lsp_lookup_doc(be, doc, byte_offset) {
                     .Some((snap, hit)) => match lsp_resolve_target(be, hit, true) {
                         .Some(ti) => {
-                            let hover_span: Option<blood.lsp.ByteSpan> = if snap.text == doc.text {
+                            let row = be.defs[hit.def_index]
+                            let hover_span: Option<blood.lsp.ByteSpan> = if snap.text == doc.text && !lsp_damaged(be, row.path, row.span.lo) {
                                 .Some(hit.span)
                             } else {
                                 .None
                             }
-                            blood.lsp.build_hover(be.defs[ti].sig, be.defs[ti].doc, "", hover_span, snap.line_index, snap.text, be.encoding)
+                            blood.lsp.build_hover(be.defs[ti].sig, be.defs[ti].doc, be.ownership.get_cloned(ti) ?? "", hover_span, snap.line_index, snap.text, be.encoding)
                         }
                         .None => .None
                     }

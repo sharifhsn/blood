@@ -150,7 +150,7 @@ pub struct Server {
     server_version: str,
     root_uri: Option<str>,
     docs: OpenDocs,
-    published_uris: Set<str>,
+    published: Map<str, PublishDiagnosticsParams>,
     cancelled: Set<RpcId>,
     priv in_flight: Map<RpcId, PendingRequest>,
     priv next_token: u64 = 1u64,
@@ -199,7 +199,7 @@ pub fn Server.new(move server_version: str) -> Server {
         server_version,
         root_uri: Option.None,
         docs: OpenDocs.new(),
-        published_uris: Set.new<str>(),
+        published: Map.new(),
         cancelled: Set.new<RpcId>(),
         in_flight: Map.new<RpcId, PendingRequest>(),
         exit_code: 1u8,
@@ -207,7 +207,8 @@ pub fn Server.new(move server_version: str) -> Server {
     }
 }
 
-/// Publishes a batch of per-URI diagnostics, omitting empty notifications for clean URIs.
+/// Publish complete replacements only for changed results or new document
+/// versions. A peer edit can change the result without advancing the version.
 pub fn Server.publish_many(mut s: Server, batch: Vec<PublishDiagnosticsParams>) -> Vec<str> {
     let out: Vec<str> = []
     for item in batch {
@@ -218,11 +219,10 @@ pub fn Server.publish_many(mut s: Server, batch: Vec<PublishDiagnosticsParams>) 
 }
 
 /// Emits empty `publishDiagnostics` notifications (in sorted URI order) for every previously
-/// published URI absent from `active_uris`, removing them from `s.published_uris`.
+/// published URI absent from `active_uris`, removing them from `s.published`.
 pub fn Server.clear_stale_diagnostics(mut s: Server, active_uris: Set<str>) -> Vec<str> {
     let stale: Vec<str> = []
-    let existing: Vec<str> = s.published_uris.items()
-    for uri in existing {
+    for uri in s.published.keys_view() {
         if !active_uris.contains(uri) {
             stale.push(uri.clone())
         }
@@ -232,7 +232,7 @@ pub fn Server.clear_stale_diagnostics(mut s: Server, active_uris: Set<str>) -> V
     }
     let out: Vec<str> = []
     for uri in stale {
-        let _ = s.published_uris.remove(uri)
+        let _ = s.published.remove(uri)
         let payload: PublishDiagnosticsParams = PublishDiagnosticsParams {
             uri: uri.clone(),
             version: s.docs.version(uri),
@@ -265,21 +265,20 @@ fn is_valid_json_value(text: str) -> bool {
 }
 
 fn publish_doc_diags(mut s: Server, uri: str, version: Option<i64>, move diags: Vec<Diagnostic>) -> Vec<str> {
-    let had: bool = s.published_uris.contains(uri)
-    if diags.len() == 0u64 {
-        if !had {
-            return []
-        }
-        let _ = s.published_uris.remove(uri)
-    } else {
-        let _ = s.published_uris.insert(uri.clone())
-    }
     let payload: PublishDiagnosticsParams = PublishDiagnosticsParams {
         uri: uri.clone(),
         version,
         diagnostics: diags,
     }
-    [encode_rpc_notification(rpc_notification("textDocument/publishDiagnostics", std.json.encode<PublishDiagnosticsParams>(payload)))]
+    if payload.diagnostics.is_empty() {
+        if !s.published.contains_str(uri) { return [] }
+        let _ = s.published.remove(uri)
+    } else if s.published.get_view_str(uri) is .Some(previous) && previous == payload {
+        return []
+    }
+    let encoded = std.json.encode<PublishDiagnosticsParams>(payload)
+    if !payload.diagnostics.is_empty() { s.published.insert(uri.clone(), move payload) }
+    [encode_rpc_notification(rpc_notification("textDocument/publishDiagnostics", encoded))]
 }
 
 fn handle_initialize(mut s: Server, move id: RpcId, params_json: str) -> Vec<LspEvent> {
