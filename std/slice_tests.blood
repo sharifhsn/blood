@@ -4067,3 +4067,40 @@ test "std.slice.fill overwrites empty, subslice, fixed array, and owning element
     std.slice.fill<str>(mut s_empty, long)
     assert s_empty.len() == 0u64
 }
+
+priv fn split_exchange(mut left: [u64], mut right: [u64]) {
+    let t = left[0]
+    left[0] = right[0]
+    right[0] = t
+}
+
+priv fn split_exchange_at(mut values: [u64], i: u64, j: u64) {
+    if i >= j || j >= values.len() { return }
+    let (_, tail) = values.split_at_mut(i)
+    let (a, b) = tail.split_at_mut(j - i)
+    split_exchange(mut a, mut b)
+}
+
+test "split_at_mut three regions permit exchanging arbitrary disjoint elements" {
+    for i in 0u64..5u64 {
+        for j in (i + 1)..5u64 {
+            let xs: Vec<u64> = [0, 1, 2, 3, 4]
+            let s = xs.slice_mut(0, 5)
+            split_exchange_at(mut s, i, j)
+            for k in 0u64..5u64 {
+                let want = if k == i { j } else if k == j { i } else { k }
+                assert xs[k] == want
+            }
+        }
+    }
+}
+
+test "split_at_mut boundaries include zero and length" {
+    let xs: Vec<u64> = [1, 2, 3]
+    let s = xs.slice_mut(0, 3)
+    let (empty, whole) = s.split_at_mut(0)
+    let (left, end) = whole.split_at_mut(3)
+    assert empty.len() == 0
+    assert left.len() == 3
+    assert end.len() == 0
+}

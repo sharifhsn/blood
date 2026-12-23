@@ -3629,3 +3629,7 @@ pub fn std.slice.sort_f64_stable(mut xs: [f64]) { stable_radix_run<f64>(mut xs) 
 /// Stably sorts `f32` `xs` in ascending `std.Ord.cmp` order; same contract as
 /// [[std.slice.sort_f64_stable]].
 pub fn std.slice.sort_f32_stable(mut xs: [f32]) { stable_radix_run<f32>(mut xs) }
+
+/// Split at an element boundary, lending the two disjoint regions.
+/// Either half may be empty. An index past the end traps.
+pub fn std.slice.split_at_mut<T: ?Discard>(mut xs: [T], mid: u64) -> ([T], [T]) = @intrinsic("slice_split_at_mut")
