@@ -77,6 +77,13 @@ priv fn lsp_occurrences(
         let lo = es.rel_lo.to_u64()
         let hi = lo + es.len.to_u64()
         if hi <= lo || hi > item.len() { continue }
+        if locals is .Some(table) {
+            match d.def.exprs[e] {
+                .For { each } => lsp_pattern_decls(d, table, each.binder, .ForBinder { expr: e.to_u32() }, tokens, lo, hi, base, row, mut out)
+                .Destructure { pattern, .. } => lsp_pattern_decls(d, table, pattern, .Destructure { expr: e.to_u32() }, tokens, lo, hi, base, row, mut out)
+                _ => ()
+            }
+        }
         if targets.get_cloned(e.to_u32()) is .Some(to) {
             let label = defs_last_segment(read.defs[kept[to]].name.label)
             if lsp_head_span(tokens, base, lo, hi, label, dots.contains(e.to_u32())) is .Some(span) {

@@ -103,6 +103,7 @@ priv struct LspBackend {
     priv std_cache: Option<LspStdCache> = .None
     priv open_docs: Map<str, blood.lsp.OpenDoc> = Map.new()
     priv inlay_hints: Map<str, Vec<blood.lsp.InlayHint>> = Map.new()
+    priv local_types: Map<(u64, u32), LspLocalType> = Map.new()
     priv diagnostics: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
     priv source_digests: Map<str, blood_core.ContentDigest> = Map.new()
     priv entry_names: Set<str> = Set.new()

@@ -2,6 +2,14 @@
 /// tokens already indexed for references. No type checking happens on scroll.
 namespace blood.drive;
 
+/// Hover and inlays share the same checked type. The expression arena and
+/// presentation slots are local to a single definition in the current index.
+priv struct LspLocalType {
+    priv label: str
+    priv inferred: bool
+    priv binder: blood.Binder
+}
+
 priv fn lsp_hint_type_name(full: str, ns: str) -> str {
     for row in blood.resolve.PRELUDE_ITEMS {
         if row.1 == full { return row.0.clone() }
@@ -57,38 +65,43 @@ priv fn lsp_hint_type(
 
 priv fn lsp_cfg_hints(
     mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, own: [QuerySlotTarget],
-    d: K2Def, cfg: blood.cfg.Cfg, mut pending: Map<u32, u64>,
+    d: K2Def, cfg: blood.cfg.Cfg, mut pending: Map<u32, (u64, bool)>,
+    row: u64, mut types: Map<(u64, u32), LspLocalType>,
     doc: blood.lsp.OpenDoc, encoding: blood.lsp.PositionEncoding, mut hints: Vec<blood.lsp.InlayHint>,
 ) needs { std.sys.Fs } {
     if pending.is_empty() { return }
     for local in cfg.locals.rows {
         let .Some(slot) = local.pres_local else { continue }
-        let offset = pending.get_cloned(slot) ?? continue
+        let (offset, inferred) = pending.get_cloned(slot) ?? continue
         let ty = blood.detach_ty(cfg.types, local.ty)
         let label = lsp_hint_type(mut cs, mut cache, own, d, ty) ?? continue
-        let position = doc.index.offset_to_position(doc.text, offset, encoding)
-        hints.push(blood.lsp.InlayHint { position, label: ": $label" })
+        if inferred {
+            let position = doc.index.offset_to_position(doc.text, offset, encoding)
+            hints.push(blood.lsp.InlayHint { position, label: ": $label" })
+        }
+        types.insert((row, slot), LspLocalType { label, inferred, binder: local.binder })
         let _ = pending.remove(slot)
         if pending.is_empty() { return }
     }
     for closure in cfg.closures.rows {
-        lsp_cfg_hints(mut cs, mut cache, own, d, closure.body, mut pending, doc, encoding, mut hints)
+        lsp_cfg_hints(mut cs, mut cache, own, d, closure.body, mut pending, row, mut types, doc, encoding, mut hints)
     }
 }
 
 priv fn lsp_member_hints(
     mut cs: blood.query.QuerySession, mut cache: QueryDiagNameCache, d: K2Def, indexed: LspDefInfo,
+    mut types: Map<(u64, u32), LspLocalType>,
     doc: blood.lsp.OpenDoc, encoding: blood.lsp.PositionEncoding, mut hints: Vec<blood.lsp.InlayHint>,
 ) needs { std.sys.Fs } {
     let inferred = Set.new<u32>()
     for item in d.open {
         if item is .LetType { expr } { let _ = inferred.insert(expr) }
     }
-    if inferred.is_empty() { return }
-    let pending = Map.new<u32, u64>()
+    let pending = Map.new<u32, (u64, bool)>()
     for occ in indexed.uses {
-        if occ.declaration && occ.expr is .Some(e) && inferred.contains(e) && occ.symbol.local is .Some(slot) {
-            pending.insert(slot, occ.span.hi)
+        if occ.declaration && occ.symbol.local is .Some(slot) {
+            let implicit = occ.expr is .Some(e) && inferred.contains(e)
+            pending.insert(slot, (occ.span.hi, implicit))
         }
     }
     if pending.is_empty() { return }
@@ -100,17 +113,19 @@ priv fn lsp_member_hints(
         if lineage is .Some(lin) { own.push(.Follow(blood.query.as_id(lin))) }
         else { own.push(.Missing) }
     }
-    lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, cfg, mut pending, doc, encoding, mut hints)
+    let row = indexed.def_index
+    lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, cfg, mut pending, row, mut types, doc, encoding, mut hints)
     for op in ops {
-        lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, op, mut pending, doc, encoding, mut hints)
+        lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, op, mut pending, row, mut types, doc, encoding, mut hints)
     }
     if step_cfg is .Some(step) {
-        lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, step, mut pending, doc, encoding, mut hints)
+        lsp_cfg_hints(mut cs, mut cache, own.view_of(), d, step, mut pending, row, mut types, doc, encoding, mut hints)
     }
 }
 
 priv fn lsp_collect_hints(
     be: LspBackend, mut cs: blood.query.QuerySession, read: K2Read,
+    mut types: Map<(u64, u32), LspLocalType>,
 ) -> Map<str, Vec<blood.lsp.InlayHint>> needs { std.sys.Fs } {
     let out = Map.new<str, Vec<blood.lsp.InlayHint>>()
     let cache = QueryDiagNameCache {}
@@ -122,7 +137,7 @@ priv fn lsp_collect_hints(
         for i in rows.view_of() {
             let row = read.by_id.get_cloned(be.defs[i].id) ?? continue
             lsp_argument_hints(be, read.defs[row], be.defs[i], doc, mut hints)
-            lsp_member_hints(mut cs, mut cache, read.defs[row], be.defs[i], doc, be.encoding, mut hints)
+            lsp_member_hints(mut cs, mut cache, read.defs[row], be.defs[i], mut types, doc, be.encoding, mut hints)
         }
         hints.sort_by(|a: blood.lsp.InlayHint, b: blood.lsp.InlayHint| -> Ordering {
             blood.lsp.compare_positions(a.position, b.position)
