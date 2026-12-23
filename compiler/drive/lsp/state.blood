@@ -54,6 +54,7 @@ priv struct LspDefInfo {
     priv is_upstream_std: bool
     priv has_span: bool
     priv sig: str
+    priv params: Vec<LspParam> = []
     priv doc: str
     priv span: blood.lsp.ByteSpan
     priv selection_span: blood.lsp.ByteSpan
@@ -102,6 +103,10 @@ priv struct LspBackend {
     priv std_cache: Option<LspStdCache> = .None
     priv open_docs: Map<str, blood.lsp.OpenDoc> = Map.new()
     priv inlay_hints: Map<str, Vec<blood.lsp.InlayHint>> = Map.new()
+    priv local_types: Map<(u64, u32), LspLocalType> = Map.new()
+    priv diagnostics: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
+    priv source_digests: Map<str, blood_core.ContentDigest> = Map.new()
+    priv entry_names: Set<str> = Set.new()
     priv uri_by_rel: Map<str, str> = Map.new()
     priv snapshots: blood.lsp.SnapshotStore = blood.lsp.SnapshotStore.new()
     priv defs: Vec<LspDefInfo> = []

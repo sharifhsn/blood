@@ -241,12 +241,12 @@ pub struct CompletionItem {
     @std.Json(omit_empty: true) pub documentation: Option<MarkupContent> = .None,
 }
 
-/// A type label inserted after a binding name, without editing the buffer.
+/// A virtual type or parameter label, without editing the buffer.
 @derive(std.Json, std.Eq)
 pub struct InlayHint {
     pub position: Position,
     pub label: str,
-    /// InlayHintKind.Type in LSP 3.17.
+    /// InlayHintKind.Type (1) or Parameter (2).
     pub kind: u32 = 1,
 }
 
@@ -278,6 +278,11 @@ pub struct ServerCapabilities {
     pub completion_provider: CompletionOptions,
     pub references_provider: bool,
     pub inlay_hint_provider: bool,
+    pub signature_help_provider: SignatureOptions,
+    pub semantic_tokens_provider: SemanticOptions,
+    pub document_highlight_provider: bool,
+    pub rename_provider: RenameOptions,
+    pub code_action_provider: ActionOptions,
     document_symbol_provider: bool,
     workspace_symbol_provider: bool,
     folding_range_provider: bool,

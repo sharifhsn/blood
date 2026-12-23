@@ -1487,3 +1487,42 @@ test "lsp_backend: inferred let types follow checked bindings and half-open rang
         assert lsp_hints_in_range(be, uri, 3, full).is_empty()
     }
 }
+
+test "lsp_backend: signature argument nesting, skipped receivers and identifier validation" {
+    let ts = blood.parse_lex(r#"choose(pair(1, 2), "a,b", Box<u8, u16>.new(), "#)?
+    let .Some((head, active)) = lsp_call_head(ts) else { assert false; return }
+    assert ts[head].text == "choose" && active == 3
+    let sig = "fn Point.add(p: Point, other: (u64, u64), delta: Map<str, u64>) -> Point"
+    let .Some(info) = lsp_signature(sig, "Add", true, 1) else { assert false; return }
+    assert info.active_parameter == 1
+    assert info.signatures[0].parameters.len() == 2
+    assert info.signatures[0].parameters[0].label == "other: (u64, u64)"
+    assert !info.signatures[0].label.contains("p: Point")
+    assert lsp_plain_name("result_2") && !lsp_plain_name("let") && !lsp_plain_name("a.b") && !lsp_plain_name("a b")
+}
+
+test "lsp_backend: local definition and hover distinguish shadowed bindings" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-lsp-local")?
+        defer { std.os.remove_all(root) ?? () }
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let src = "namespace demo\npub fn read(input: u64) -> u64 {\n    let value = input\n    if true { let value = false; let _ = value }\n    value + 1\n}\n"
+        lt_put("$root/main.blood", src)?
+        let uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { root: root.clone(), identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let doc = lt_doc(uri.clone(), 1, src.clone())
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: doc.clone() })
+        let inner = lt_find_byte(src, "value }") + 1
+        let outer = lt_find_byte(src, "value +") + 1
+        assert lt_hover_has(mut be, uri, src, inner, "let value: bool", "Line 4")
+        assert lt_hover_has(mut be, uri, src, outer, "let value: u64", "Line 3")
+        assert lt_hover_has(mut be, uri, src, lt_find_byte(src, "input\n"), "input: u64", "Parameter")
+        let id = blood.lsp.RpcId.Int { value: 42 }
+        let result = lsp_backend_handle(mut be, .Definition { id, doc, byte_offset: outer, token: 7 })
+        let .Definition { result: .Some(loc), .. } = result else { assert false; return }
+        assert loc.uri == uri && loc.range.start.line == 2 && loc.range.start.character == 8
+        assert loc.range.end.character == 13
+    }
+}
