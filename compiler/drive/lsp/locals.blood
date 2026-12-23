@@ -2,8 +2,24 @@
 /// scoped slot used for references. No spelling search or stale offset map.
 namespace blood.drive;
 
-/// For and destructuring binders have pattern slots instead of let
-/// expression slots. Only accept unique tokens in the binding part.
+/// Match each lowered control expression to its written patterns. The
+/// expression span is item-relative, the parser includes the source prefix.
+priv fn lsp_control_patterns(tree: blood.Surface, skip: u64) -> Map<(u64, u64), Vec<blood.TextSpan>> {
+    let result = Map.new<(u64, u64), Vec<blood.TextSpan>>()
+    for expr in tree.exprs {
+        if expr.span.lo.to_u64() < skip { continue }
+        let key = (expr.span.lo.to_u64() - skip, expr.span.hi.to_u64() - skip)
+        match expr.kind {
+            .Is { pat, .. } => result.insert(key, [tree.pats[pat.index()].span])
+            .Match { arms, .. } | .Try { arms, .. } => result.insert(key, [tree.pats[a.pat.index()].span for a in arms])
+            _ => ()
+        }
+    }
+    result
+}
+
+/// Only accept unique tokens inside the binder. Ambiguous alternatives
+/// must not become an editable declaration for just one spelling.
 priv fn lsp_pattern_decls(
     d: K2Def, table: blood.PresLocalTable, pat: std.meta.Pat, source: K2PatSource,
     tokens: Vec<blood.LexToken>, lo: u64, hi: u64, base: u64, row: u64,
@@ -11,12 +27,16 @@ priv fn lsp_pattern_decls(
 ) {
     let first = lsp_token_at(tokens, lo)
     if first >= tokens.len() { return }
-    let keyword = if source is .ForBinder { "for" } else { "let" }
-    if tokens[first].text != keyword { return }
-    let end = first + 1
+    let begin = first
+    if source is .ForBinder || source is .Destructure {
+        let keyword = if source is .ForBinder { "for" } else { "let" }
+        if tokens[first].text != keyword { return }
+        begin += 1
+    }
+    let end = begin
     while end < tokens.len() && tokens[end].span.lo.to_u64() < hi {
-        if tokens[end].text == "in" || tokens[end].text == "=" || tokens[end].text == ":" { break }
-        if tokens[end].text == "{" || tokens[end].text == "|" { return }
+        if begin != first && (tokens[end].text == "in" || tokens[end].text == "=" || tokens[end].text == ":") { break }
+        if (begin != first && tokens[end].text == "{") || tokens[end].text == "|" { return }
         end += 1
     }
     let bindings: Vec<(str, K2LocalBind)> = []
@@ -28,8 +48,9 @@ priv fn lsp_pattern_decls(
         let label = d.sidecar.locals[slot.to_u64()]
         if label == "" || label == "_" { continue }
         let found: Option<blood.TextSpan> = .None
-        for i in first + 1..end {
+        for i in begin..end {
             if tokens[i].text != label { continue }
+            if i + 1 < end && tokens[i + 1].text == ":" { continue }
             if found is .Some(_) { found = .None; break }
             found = .Some(tokens[i].span)
         }

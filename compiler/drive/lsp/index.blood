@@ -897,8 +897,9 @@ priv fn lsp_index_from_read(
             defs_by_path.push_entry<str, u64>(rel.clone(), out_idx)
         }
         let uses: Vec<LspOccurrence> = []
+        let variants: Vec<LspVariant> = []
         if has_span && d.loaded {
-            uses = lsp_occurrences(read, i, out_idx, row_to_out, kept_rows, expr_targets, item_file_lo, sel_span)
+            uses = lsp_occurrences(read, i, out_idx, row_to_out, kept_rows, expr_targets, item_file_lo, sel_span, mut variants)
         }
         let fields: Vec<str> = []
         if d.loaded && d.def.kind is .Struct { fields: fs, .. } {
@@ -913,6 +914,8 @@ priv fn lsp_index_from_read(
         let params: Vec<LspParam> = if d.tag == "fn" { lsp_params(sig) } else { [] }
         defs.push(LspDefInfo {
             params,
+            variants,
+            return_owner: lsp_return_owner(read, d),
             operations,
             field_docs,
             uses,
