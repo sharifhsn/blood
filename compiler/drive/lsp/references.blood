@@ -57,6 +57,7 @@ priv fn lsp_head_span(tokens: Vec<blood.LexToken>, base: u64, lo: u64, hi: u64, 
 priv fn lsp_occurrences(
     read: K2Read, i: u64, row: u64, row_to_out: Map<u64, u64>, kept: Vec<u64>,
     targets: Map<u32, u64>, base: u64, selection: blood.lsp.ByteSpan,
+    mut variants: Vec<LspVariant>,
 ) -> Vec<LspOccurrence> {
     let d = read.defs[i]
     let out: Vec<LspOccurrence> = []
@@ -68,6 +69,8 @@ priv fn lsp_occurrences(
     if skip > src.len() || !src.is_char_boundary(skip) { return out }
     let item = src[skip..src.len()]
     let tokens = blood.parse_lex(item) ?? return out
+    let parsed = (try blood.parse(src)).ok()
+    let patterns: Map<(u64, u64), Vec<blood.TextSpan>> = if parsed is .Some(tree) { lsp_control_patterns(tree, skip) } else { Map.new() }
     let locals = blood.scoped_pres_locals(d.def, 512, (d.def.exprs.len() + d.def.pats.len()) * 16 + 16384)
     let dots = Set.new<u32>()
     for site in d.dot_sites { let _ = dots.insert(site.expr) }
@@ -81,6 +84,19 @@ priv fn lsp_occurrences(
             match d.def.exprs[e] {
                 .For { each } => lsp_pattern_decls(d, table, each.binder, .ForBinder { expr: e.to_u32() }, tokens, lo, hi, base, row, mut out)
                 .Destructure { pattern, .. } => lsp_pattern_decls(d, table, pattern, .Destructure { expr: e.to_u32() }, tokens, lo, hi, base, row, mut out)
+                .Is { pattern, .. } => if patterns.get_view((lo, hi)) is .Some(spans) && spans.len() == 1 {
+                    let span = spans[0]
+                    lsp_pattern_decls(d, table, pattern, .IsExpr { expr: e.to_u32() }, tokens, span.lo.to_u64() - skip, span.hi.to_u64() - skip, base, row, mut out)
+                }
+                .Match { arms, .. } | .Try { arms, .. } => if patterns.get_view((lo, hi)) is .Some(spans) && spans.len() == arms.len() {
+                    for ai in 0..arms.len() {
+                        let source: K2PatSource = if d.def.exprs[e] is .Match {
+                            .MatchArm { expr: e.to_u32(), arm: ai.to_u32() }
+                        } else { .CatchArm { expr: e.to_u32(), arm: ai.to_u32() } }
+                        let span = spans[ai]
+                        lsp_pattern_decls(d, table, arms[ai].pat, source, tokens, span.lo.to_u64() - skip, span.hi.to_u64() - skip, base, row, mut out)
+                    }
+                }
                 _ => ()
             }
         }
@@ -105,8 +121,9 @@ priv fn lsp_occurrences(
 
     // Parameter and type syntax has no expression id. Restrict type paths to
     // resolved named slots of this definition, rejecting ambiguous short names.
-    let tree = blood.parse(src) ?? return out
+    let tree = parsed ?? return out
     for decl in tree.items {
+        if decl.kind is .Enum { variants = lsp_surface_variants(tree, decl, false) }
         if decl.kind is .Fn { params, .. } {
             for p in 0..params.len() {
                 let param = params[p]

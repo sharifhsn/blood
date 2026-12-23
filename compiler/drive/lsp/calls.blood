@@ -146,7 +146,7 @@ priv fn lsp_signature_help(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64)
     if lsp_completion_tree(doc.text, off, off) is .Some(tree) {
         ns = tree.ns.clone()
         for scope in tree.scopes { if scope.span.lo.to_u64() < off { ns = scope.ns.clone() } }
-        let bindings = lsp_visible_bindings(tree, off)
+        let bindings = lsp_visible_bindings(mut be, doc, tree, ns, off)
         if owner == "" && bindings.contains_str(name) { return .None }
         if owner != "" && bindings.get_cloned_str(owner) is .Some(ty) {
             if ty == "" { return .None }

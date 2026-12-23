@@ -39,6 +39,7 @@ priv struct LspStdDocs {
     priv pack: Option<Vec<u8>> = .None
     priv files: Set<str> = Set.new()
     priv functions: Map<str, LspMember> = Map.new()
+    priv enums: Map<str, Vec<LspVariant>> = Map.new()
 }
 
 /// Read the original signatures and comments of catalog-only functions
@@ -50,9 +51,17 @@ priv fn lsp_std_docs(lib: QueryStd, mut cache: LspStdDocs, path: str) needs { st
         if blood.ingest.vis_is_private(row.binding.name) { continue }
         let .Some(sm) = row.source_map else { continue }
         let form = blood.ingest.slot_form_decode_view(row.form.view_of()) ?? continue
-        if !(blood.ingest.form_template_tag(form.canon) is .Some(.Fn)) { continue }
+        let tag = blood.ingest.form_template_tag(form.canon) ?? continue
+        if !(tag is .Fn || tag is .Enum) { continue }
         let source = std.bytes.to_str(row.snippet.view_of()) ?? continue
         let full = blood.declared_join(row.projection.ns, row.projection.label)
+        if tag is .Enum {
+            let tree = blood.parse(source) ?? continue
+            for item in tree.items {
+                if item.kind is .Enum { cache.enums.insert(full.clone(), lsp_surface_variants(tree, item, false)) }
+            }
+            continue
+        }
         let sig = extract_def_sig(source, full, "fn")
         let docs = blood.ingest.sourcemap_docs(source, sm.prefix_bytes, sm.docs_len)
         cache.functions.insert(full.clone(), LspMember { name: defs_last_segment(full), sig, docs })
@@ -90,30 +99,95 @@ priv fn LspSuggestions.add(mut s: LspSuggestions, name: str, kind: u32, detail: 
 
 priv fn lsp_completion_tree(text: str, start: u64, end: u64) -> Option<blood.Surface> {
     let before = text[0..start].clone()
-    before.push("bloodCursor")
+    // A newline followed by .Upper starts a new pattern, while .lower
+    // continues the previous arm's expression as a field access.
+    let line = start
+    if start > 0 && text.byte(start - 1) == '.' {
+        line -= 1
+        while line > 0 && lsp_is_hspace(text.byte(line - 1)) { line -= 1 }
+    }
+    let variant = line < start && line > 0 && text.byte(line - 1) == '\n'
+    before.push(if variant { "BloodCursor" } else { "bloodCursor" })
     // The inserted token must be an identifier, not part of a string or comment.
     let tokens = blood.parse_lex(before) ?? return .None
     if tokens.len() < 2 || tokens[tokens.len() - 2].span.lo.to_u64() != start { return .None }
     let source = before.clone()
     source.push(text[end..text.len()])
     if (try blood.parse(source)) is .Ok(tree) { return .Some(tree) }
+    // Remember the unfinished control head at each delimiter depth. Close
+    // nested calls before supplying its missing body, including inside a
+    // call argument or match arm. Only the temporary parse sees these tokens.
     let closers: Vec<str> = []
+    let heads: Vec<str> = [""]
     for t in tokens {
-        if t.text == "(" { closers.push(")") }
-        else if t.text == "[" { closers.push("]") }
-        else if t.text == "{" { closers.push("}") }
-        else if t.text == ")" || t.text == "]" || t.text == "}" { let _ = closers.pop() ?? return .None }
+        let level = closers.len()
+        if t.text == "if" || t.text == "while" || t.text == "match" { heads[level] = t.text.clone() }
+        else if t.text == "=>" { heads[level] = "arm" }
+        else if t.text == ";" { heads[level] = "" }
+        else if t.text == "(" || t.text == "[" || t.text == "{" {
+            let arm = t.text == "{" && heads[level] == "match"
+            if t.text == "{" { heads[level] = "" }
+            closers.push(if t.text == "(" { ")" } else if t.text == "[" { "]" } else { "}" })
+            heads.push(if arm { "arm" } else { "" })
+        } else if t.text == ")" || t.text == "]" || t.text == "}" {
+            let _ = closers.pop() ?? return .None
+            let _ = heads.pop() ?? return .None
+        }
     }
-    while !closers.is_empty() { before.push(closers.pop() ?? break) }
-    (try blood.parse(before)).ok()
+    let repaired = before.clone()
+    let guard = before.clone()
+    while !closers.is_empty() {
+        let close = closers.pop() ?? break
+        let head = heads.pop() ?? break
+        if head != "" {
+            let body = if head == "match" { " { _ => () }" } else if head == "arm" { " => ()" } else { " {}" }
+            repaired.push(body)
+            guard.push(if head == "if" { " => ()" } else { body })
+        }
+        before.push(close)
+        repaired.push(close)
+        guard.push(close)
+    }
+    if (try blood.parse(before)) is .Ok(tree) { return .Some(tree) }
+    if repaired != before && (try blood.parse(repaired)) is .Ok(tree) { return .Some(tree) }
+    if guard != repaired { return (try blood.parse(guard)).ok() }
+    .None
 }
 
 priv fn lsp_type_name(tree: blood.Surface, ty: blood.SurfaceTyId) -> str {
     if tree.types[ty.index()].kind is .Path { name, .. } { name.clone() } else { "" }
 }
 
-priv fn lsp_value_type(tree: blood.Surface, value: blood.SurfaceExprId) -> str {
+/// A call can point into another file even when the caller is half written.
+/// Resolve its declared owner before the read session is released.
+priv fn lsp_return_owner(read: K2Read, d: K2Def) -> str {
+    if !d.loaded { return "" }
+    let .Fn { func } = d.def.kind else { return "" }
+    let at = k2_peel_view_mut(d.def.types, func.ret.id) ?? return ""
+    match d.def.types[at] {
+        .Named { def, .. } => {
+            let id = k2_slot_id(d, def) ?? return ""
+            let row = read.by_id.get_cloned(id) ?? return ""
+            read.defs[row].display.clone()
+        }
+        .Str | .Text { .. } => "str"
+        .Bool => "bool"
+        .Scalar { kind } => blood.codec.scalar_row(kind).spell.clone()
+        _ => ""
+    }
+}
+
+priv fn lsp_value_type(be: LspBackend, tree: blood.Surface, ns: str, names: Map<str, str>, value: blood.SurfaceExprId, depth: u32) -> str {
+    if depth > 64 { return "" }
     match tree.exprs[value.index()].kind {
+        .Path { name } => return names.get_cloned_str(name) ?? ""
+        .Block { tail: .Some(last), .. } | .Let { body: last, .. } | .LetPat { body: last, .. } =>
+            return lsp_value_type(be, tree, ns, names, last, depth + 1)
+        .If { then_branch, else_branch: .Some(other), .. } => {
+            let a = lsp_value_type(be, tree, ns, names, then_branch, depth + 1)
+            let b = lsp_value_type(be, tree, ns, names, other, depth + 1)
+            if a == b { return a }
+        }
         .Construct { head, .. } => {
             if tree.exprs[head.index()].kind is .Path { name } { return name.clone() }
         }
@@ -121,8 +195,13 @@ priv fn lsp_value_type(tree: blood.Surface, value: blood.SurfaceExprId) -> str {
         .Format { .. } => return "str"
         .Call { callee, .. } => {
             if tree.exprs[callee.index()].kind is .Path { name } {
+                if names.contains_str(name) { return "" }
+                let full = blood.declared_join(ns, name)
                 for item in tree.items {
-                    if item.name == name && item.kind is .Fn { ret: .Some(ty), .. } { return lsp_type_name(tree, ty) }
+                    if item.ns == ns && item.name == name && item.kind is .Fn { ret: .Some(ty), .. } { return lsp_type_name(tree, ty) }
+                }
+                for d in be.defs {
+                    if d.tag == "fn" && (d.display == full || d.display == name) { return d.return_owner.clone() }
                 }
             }
         }
@@ -136,35 +215,217 @@ priv fn lsp_inside(tree: blood.Surface, body: blood.SurfaceExprId, offset: u64) 
     span.lo.to_u64() <= offset && offset < span.hi.to_u64()
 }
 
-priv fn lsp_visible_bindings(tree: blood.Surface, offset: u64) -> Map<str, str> {
-    let names = Map.new<str, str>()
+/// Preserve field names and generic positions for incomplete pattern
+/// expressions. The current document, peer files and sealed library use
+/// the same syntax projection, including user-defined generic enums.
+priv struct LspPayload {
+    priv name: str
+    priv owner: str
+    priv param: Option<u64>
+}
+
+priv struct LspVariant {
+    priv name: str
+    priv fields: Vec<LspPayload>
+}
+
+priv fn lsp_surface_variants(tree: blood.Surface, item: blood.SurfaceItem, local: bool) -> Vec<LspVariant> {
+    let .Enum { variants } = item.kind else { return [] }
+    let out: Vec<LspVariant> = []
+    for v in variants {
+        if v.private && !local { continue }
+        let fields: Vec<LspPayload> = []
+        for f in v.fields {
+            let owner = lsp_type_name(tree, f.ty)
+            let param: Option<u64> = .None
+            for i in 0..item.generics.len() {
+                if item.generics[i].name == owner { param = .Some(i); break }
+            }
+            fields.push(LspPayload { name: f.name.clone(), owner, param })
+        }
+        out.push(LspVariant { name: v.name.clone(), fields })
+    }
+    out
+}
+
+priv fn lsp_variants(mut be: LspBackend, tree: blood.Surface, ns: str, ty: str) -> Vec<LspVariant> needs { std.sys.Fs } {
+    let full = if ty.contains(".") { ty.clone() } else { blood.declared_join(ns, ty) }
     for item in tree.items {
-        if item.kind is .Fn { params, body, .. } && lsp_inside(tree, body, offset) {
-            for p in params { names.insert(p.name.clone(), lsp_type_name(tree, p.ty)) }
+        if item.kind is .Enum && blood.declared_join(item.ns, item.name) == full {
+            return lsp_surface_variants(tree, item, true)
         }
     }
-    // Surface expressions are emitted inside out. Visit the enclosing scopes first.
+    for d in be.defs {
+        if !d.private && d.tag == "enum" && d.display == full { return d.variants.clone() }
+    }
+    let owner = blood.resolve.std_prelude().get_cloned_str(ty) ?? ty.clone()
+    let at = k2_last_dot(owner) ?? return []
+    if !be.std_docs.enums.contains_str(owner) && be.std_members.get_view_str(owner[0..at]) is .Some(members) {
+        for member in members.view_of() {
+            if member.name != owner[at + 1..owner.len()] { continue }
+            lsp_std_docs(be.std_lib, mut be.std_docs, member.path)
+            break
+        }
+    }
+    be.std_docs.enums.get_cloned_str(owner) ?? []
+}
+
+/// The cursor may be in a broken overlay, where no checked slots exist.
+/// Keep the written type and declaration interval alongside each visible
+/// name so an inner binding also shadows the outer binding's type.
+priv struct LspBindings {
+    priv ns: str
+    priv names: Map<str, str> = Map.new()
+    priv written: Map<str, blood.SurfaceTyId> = Map.new()
+    priv spans: Map<str, blood.TextSpan> = Map.new()
+}
+
+priv fn LspBindings.bind(mut b: LspBindings, tree: blood.Surface, name: str, span: blood.TextSpan, ty: Option<blood.SurfaceTyId>, detail: str) {
+    if name == "_" { return }
+    b.spans.insert(name.clone(), span)
+    if ty is .Some(t) {
+        b.written.insert(name.clone(), t)
+        b.names.insert(name.clone(), lsp_type_name(tree, t))
+    } else {
+        let _ = b.written.remove(name)
+        b.names.insert(name.clone(), detail.clone())
+    }
+}
+
+priv fn lsp_written_type(tree: blood.Surface, b: LspBindings, value: blood.SurfaceExprId) -> Option<blood.SurfaceTyId> {
+    if tree.exprs[value.index()].kind is .Path { name } { return b.written.get_cloned_str(name) }
+    .None
+}
+
+/// Walk the same binders as the resolver's pattern_walk. Alternatives
+/// share slots, and a capitalized test name is a constant or variant.
+priv fn lsp_bind_pattern(tree: blood.Surface, pat: blood.SurfacePatId, ty: Option<blood.SurfaceTyId>, mut b: LspBindings, mut be: LspBackend, detail: str) needs { std.sys.Fs } {
+    let node = tree.pats[pat.index()]
+    match node.kind {
+        .Name { path } => if !path.contains(".") && !blood.pat_bare_name(path) {
+            b.bind(tree, path, node.span, ty, detail)
+        }
+        .Variant { path, fields, .. } => {
+            let payload: Vec<LspPayload> = []
+            if ty is .Some(t) {
+                let variants = lsp_variants(mut be, tree, b.ns, lsp_type_name(tree, t))
+                for v in variants {
+                    if v.name == defs_last_segment(path) { payload = v.fields.clone(); break }
+                }
+            }
+            for f in fields {
+                let child: Option<blood.SurfaceTyId> = .None
+                let owner = ""
+                for i in 0..payload.len() {
+                    if f.name != payload[i].name && f.name != "$i" { continue }
+                    if payload[i].param is .Some(j) {
+                        if ty is .Some(t) && tree.types[t.index()].kind is .Path { args, .. } && j < args.len() { child = .Some(args[j]) }
+                    } else { owner = payload[i].owner.clone() }
+                    break
+                }
+                lsp_bind_pattern(tree, f.pat, child, mut b, mut be, owner)
+            }
+        }
+        .Tuple { items } => for i in 0..items.len() {
+            let child: Option<blood.SurfaceTyId> = .None
+            if ty is .Some(t) && tree.types[t.index()].kind is .Tuple { items: types } && i < types.len() { child = .Some(types[i]) }
+            lsp_bind_pattern(tree, items[i], child, mut b, mut be, "")
+        }
+        .Or { alts } => if !alts.is_empty() { lsp_bind_pattern(tree, alts[0], ty, mut b, mut be, "") }
+        _ => ()
+    }
+}
+
+/// Match condition_scope and condition_or_scope. Only a directly negated
+/// test binds on the false edge of ||. Neither edge exports to an else.
+priv fn lsp_bind_condition(tree: blood.Surface, cond: blood.SurfaceExprId, positive: bool, mut b: LspBindings, mut be: LspBackend) needs { std.sys.Fs } {
+    let todo: Vec<blood.SurfaceExprId> = [cond]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? break
+        let part = tree.exprs[id.index()]
+        if part.kind is .Binary { op, lhs, rhs } && ((positive && op is .And) || (!positive && op is .Or)) {
+            todo.push(rhs)
+            todo.push(lhs)
+            continue
+        }
+        let probe = id
+        if !positive {
+            let .Unary { op: .Not, operand } = part.kind else { continue }
+            probe = operand
+        }
+        if tree.exprs[probe.index()].kind is .Is { value, pat } {
+            let ty = lsp_written_type(tree, b, value)
+            lsp_bind_pattern(tree, pat, ty, mut b, mut be, "")
+        }
+    }
+}
+
+priv fn lsp_visible_bindings(mut be: LspBackend, doc: blood.lsp.OpenDoc, tree: blood.Surface, ns: str, offset: u64) -> Map<str, str> needs { std.sys.Fs } {
+    let b = LspBindings { ns: ns.clone() }
+    for item in tree.items {
+        if item.kind is .Fn { params, body, .. } && lsp_inside(tree, body, offset) {
+            for p in params { b.bind(tree, p.name, p.span, .Some(p.ty), "") }
+        }
+    }
+    // Surface expressions are emitted inside out. Visit enclosing scopes first.
     let n = tree.exprs.len()
     while n > 0 {
         n -= 1
         match tree.exprs[n].kind {
             .Let { name, ty, value, body } => if lsp_inside(tree, body, offset) {
-                let detail = if ty is .Some(t) { lsp_type_name(tree, t) } else { lsp_value_type(tree, value) }
-                names.insert(name.clone(), detail)
+                let detail = if ty is .Some(_) { "" } else { lsp_value_type(be, tree, ns, b.names, value, 0) }
+                let span = blood.TextSpan { lo: tree.exprs[n].span.lo, hi: tree.exprs[value.index()].span.lo }
+                b.bind(tree, name, span, ty, detail)
             }
             .Closure { params, body, .. } => if lsp_inside(tree, body, offset) {
-                for p in params {
-                    let detail = if p.ty is .Some(t) { lsp_type_name(tree, t) } else { "" }
-                    names.insert(p.name.clone(), detail)
+                for p in params { b.bind(tree, p.name, p.span, p.ty, "") }
+            }
+            .For { pat, ty, body, .. } | .LetPat { pat, ty, body, .. } => if lsp_inside(tree, body, offset) {
+                lsp_bind_pattern(tree, pat, ty, mut b, mut be, "")
+            }
+            .If { cond, then_branch: body, .. } | .While { cond, body } => if lsp_inside(tree, body, offset) {
+                lsp_bind_condition(tree, cond, true, mut b, mut be)
+            }
+            .Binary { op, lhs, rhs } => if (op is .And || op is .Or) && lsp_inside(tree, rhs, offset) {
+                lsp_bind_condition(tree, lhs, op is .And, mut b, mut be)
+            }
+            .Match { scrutinee: value, arms } | .Try { body: value, arms, .. } => for arm in arms {
+                if lsp_inside(tree, arm.body, offset) || (arm.guard is .Some(g) && lsp_inside(tree, g, offset)) {
+                    let ty: Option<blood.SurfaceTyId> = if tree.exprs[n].kind is .Match { lsp_written_type(tree, b, value) } else { .None }
+                    lsp_bind_pattern(tree, arm.pat, ty, mut b, mut be, "")
                 }
             }
-            .For { pat, body, .. } | .LetPat { pat, body, .. } => if lsp_inside(tree, body, offset) {
-                if tree.pats[pat.index()].kind is .Name { path } { names.insert(path.clone(), "") }
+            .Comprehension { pat, ty, item, filter, .. } => {
+                if lsp_inside(tree, item, offset) || (filter is .Some(g) && lsp_inside(tree, g, offset)) {
+                    lsp_bind_pattern(tree, pat, ty, mut b, mut be, "")
+                }
             }
             _ => ()
         }
     }
-    names
+    // Prefer compiler types when this exact declaration has been checked.
+    if be.current_index && be.snapshots.entries.get_view_str(doc.uri) is .Some(snap) && snap.version == doc.version && snap.text == doc.text {
+        let rel = lsp_rel_path(be.cfg.root, doc.uri) ?? ""
+        if be.defs_by_path.get_view_str(rel) is .Some(rows) {
+            for row in rows.view_of() {
+                if !be.defs[row].span.touches(offset) { continue }
+                for occ in be.defs[row].uses {
+                    if !occ.declaration || occ.span.hi > offset { continue }
+                    let slot = occ.symbol.local ?? continue
+                    let name = doc.text[occ.span.lo..occ.span.hi]
+                    let span = b.spans.get_cloned_str(name) ?? continue
+                    if span.lo.to_u64() > occ.span.lo || span.hi.to_u64() < occ.span.hi { continue }
+                    let info = be.local_types.get_view((row, slot)) ?? continue
+                    let end = 0u64
+                    while end < info.label.len() && (lsp_is_ident_byte(info.label.byte(end)) || info.label.byte(end) == '.') { end += 1 }
+                    if end > 0 && (end == info.label.len() || info.label.byte(end) == '<') {
+                        b.names.insert(name.clone(), info.label[0..end].clone())
+                    }
+                }
+            }
+        }
+    }
+    b.names
 }
 
 priv fn lsp_completion_kind(tag: str) -> u32 {
@@ -176,6 +437,41 @@ priv fn lsp_completion_kind(tag: str) -> u32 {
     else { 0 }
 }
 
+/// Leading-dot patterns take their owner from the tested expression.
+priv fn lsp_pattern_owner(be: LspBackend, tree: blood.Surface, ns: str, names: Map<str, str>, dot: u64) -> str {
+    for expr in tree.exprs {
+        match expr.kind {
+            .Is { value, pat } => if tree.pats[pat.index()].span.lo.to_u64() == dot {
+                return lsp_value_type(be, tree, ns, names, value, 0)
+            }
+            .Match { scrutinee, arms } => for arm in arms {
+                if tree.pats[arm.pat.index()].span.lo.to_u64() == dot {
+                    return lsp_value_type(be, tree, ns, names, scrutinee, 0)
+                }
+            }
+            _ => ()
+        }
+    }
+    ""
+}
+
+/// A receiver can itself be a call, literal, parenthesized value or
+/// conditional. Use the expression attached to the inserted cursor field.
+priv fn lsp_receiver_owner(be: LspBackend, tree: blood.Surface, ns: str, names: Map<str, str>, dot: u64) -> str {
+    for expr in tree.exprs {
+        if expr.span.hi.to_u64() <= dot || expr.span.lo.to_u64() > dot { continue }
+        match expr.kind {
+            .Field { base, name } | .DotCall { recv: base, member: name, .. } => {
+                if (name == "bloodCursor" || name == "BloodCursor") && tree.exprs[base.index()].span.hi.to_u64() <= dot {
+                    return lsp_value_type(be, tree, ns, names, base, 0)
+                }
+            }
+            _ => ()
+        }
+    }
+    ""
+}
+
 priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Vec<blood.lsp.CompletionItem> needs { std.sys.Fs } {
     if off > doc.text.len() { return [] }
     let start = off
@@ -183,19 +479,28 @@ priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Ve
     while start > 0 && lsp_is_ident_byte(doc.text.byte(start - 1)) { start -= 1 }
     while end < doc.text.len() && lsp_is_ident_byte(doc.text.byte(end)) { end += 1 }
     let tree = lsp_completion_tree(doc.text, start, end) ?? return []
-    let names = lsp_visible_bindings(tree, start)
     let s = LspSuggestions { prefix: doc.text[start..off].clone() }
     let ns = tree.ns.clone()
     for scope in tree.scopes { if scope.span.lo.to_u64() < start { ns = scope.ns.clone() } }
+    let names = lsp_visible_bindings(mut be, doc, tree, ns, start)
     let dot = start > 0 && doc.text.byte(start - 1) == '.'
     let owner = ns.clone()
     let instance = false
     if dot {
         let lo = start - 1
         while lo > 0 && (lsp_is_ident_byte(doc.text.byte(lo - 1)) || doc.text.byte(lo - 1) == '.') { lo -= 1 }
-        if lo == start - 1 { return [] }
         let recv = doc.text[lo..start - 1]
-        if names.get_cloned_str(recv) is .Some(ty) {
+        if recv == "" {
+            owner = lsp_pattern_owner(be, tree, ns, names, lo)
+            if owner != "" {
+                let variants = lsp_variants(mut be, tree, ns, owner)
+                for v in variants { s.add(v.name, 20, owner, "") }
+                return s.items
+            }
+            owner = lsp_receiver_owner(be, tree, ns, names, lo)
+            if owner == "" { return [] }
+            instance = true
+        } else if names.get_cloned_str(recv) is .Some(ty) {
             if ty == "" { return [] }
             instance = true
             owner = ty
@@ -217,6 +522,9 @@ priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Ve
     let pkg = for d in be.defs { if d.path == rel { break d.pkg.clone() } } else { "" }
     for d in be.defs {
         if d.private && d.path != rel && (d.pkg != pkg || dot) { continue }
+        if dot && !instance && d.display == owner {
+            for v in d.variants { s.add(v.name, 20, owner, "") }
+        }
         let kind = lsp_completion_kind(d.tag)
         if kind == 0 { continue }
         let leaf = defs_last_segment(d.display)
@@ -247,6 +555,9 @@ priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, off: u64) -> Ve
     for item in tree.items {
         let full = blood.declared_join(item.ns, item.name)
         let leaf = defs_last_segment(full)
+        if dot && !instance && full == owner && item.kind is .Enum { variants } {
+            for v in variants { s.add(v.name, 20, owner, "") }
+        }
         if instance && full == owner && item.kind is .Struct { fields } {
             for field in fields { s.add(field.name, 5, leaf, "") }
         }

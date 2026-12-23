@@ -55,6 +55,8 @@ priv struct LspDefInfo {
     priv has_span: bool
     priv sig: str
     priv params: Vec<LspParam> = []
+    priv return_owner: str = ""
+    priv variants: Vec<LspVariant> = []
     priv doc: str
     priv span: blood.lsp.ByteSpan
     priv selection_span: blood.lsp.ByteSpan
